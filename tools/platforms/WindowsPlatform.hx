@@ -352,8 +352,8 @@ class WindowsPlatform extends PlatformTarget
 
 				if (noOutput) return;
 
-				var iconPath = Path.combine(applicationDirectory, "icon.ico");
-
+				var iconPath = Path.combine(targetDirectory, "obj/icon.ico");
+				
 				if (!IconHelper.createWindowsIcon(icons, iconPath))
 				{
 					iconPath = null;
@@ -429,7 +429,7 @@ class WindowsPlatform extends PlatformTarget
 					}
 				}
 
-				var iconPath = Path.combine(applicationDirectory, "icon.ico");
+				var iconPath = Path.combine(targetDirectory, "obj/icon.ico");
 
 				if (IconHelper.createWindowsIcon(icons, iconPath) && System.hostPlatform == WINDOWS)
 				{
@@ -446,7 +446,7 @@ class WindowsPlatform extends PlatformTarget
 				System.copyFile(Path.combine(Haxelib.getPath(new Haxelib("hxcpp")), "bin/Windows64/Cppia.exe"), executablePath);
 				System.copyFile(targetDirectory + "/obj/ApplicationMain.cppia", Path.combine(applicationDirectory, "script.cppia"));
 
-				var iconPath = Path.combine(applicationDirectory, "icon.ico");
+				var iconPath = Path.combine(targetDirectory, "obj/icon.ico");
 
 				if (IconHelper.createWindowsIcon(icons, iconPath) && System.hostPlatform == WINDOWS)
 				{
@@ -623,7 +623,7 @@ class WindowsPlatform extends PlatformTarget
 					System.copyFile(targetDirectory + "/obj/Main" + (project.debug ? "-debug" : "") + ".exe", executablePath);
 				}
 
-				var iconPath = Path.combine(applicationDirectory, "icon.ico");
+				var iconPath = Path.combine(targetDirectory, "obj/icon.ico");
 
 				if (IconHelper.createWindowsIcon(icons, iconPath) && System.hostPlatform == WINDOWS)
 				{
