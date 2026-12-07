@@ -353,7 +353,8 @@ class WindowsPlatform extends PlatformTarget
 				if (noOutput) return;
 
 				var iconPath = Path.combine(targetDirectory, "obj/icon.ico");
-				
+				System.mkdir(Path.directory(iconPath));
+
 				if (!IconHelper.createWindowsIcon(icons, iconPath))
 				{
 					iconPath = null;
@@ -430,6 +431,7 @@ class WindowsPlatform extends PlatformTarget
 				}
 
 				var iconPath = Path.combine(targetDirectory, "obj/icon.ico");
+				System.mkdir(Path.directory(iconPath));
 
 				if (IconHelper.createWindowsIcon(icons, iconPath) && System.hostPlatform == WINDOWS)
 				{
@@ -447,6 +449,7 @@ class WindowsPlatform extends PlatformTarget
 				System.copyFile(targetDirectory + "/obj/ApplicationMain.cppia", Path.combine(applicationDirectory, "script.cppia"));
 
 				var iconPath = Path.combine(targetDirectory, "obj/icon.ico");
+				System.mkdir(Path.directory(iconPath));
 
 				if (IconHelper.createWindowsIcon(icons, iconPath) && System.hostPlatform == WINDOWS)
 				{
@@ -583,6 +586,10 @@ class WindowsPlatform extends PlatformTarget
 					flags.push("-Dno_console");
 				}
 
+				var iconPath = Path.combine(targetDirectory, "obj/icon.ico");
+				System.mkdir(Path.directory(iconPath));
+				IconHelper.createWindowsIcon(icons, iconPath);
+
 				if (!project.targetFlags.exists("static"))
 				{
 					System.runCommand("", "haxe", haxeArgs);
@@ -621,14 +628,6 @@ class WindowsPlatform extends PlatformTarget
 					CPPHelper.compile(project, targetDirectory + "/obj", flags, "BuildMain.xml");
 
 					System.copyFile(targetDirectory + "/obj/Main" + (project.debug ? "-debug" : "") + ".exe", executablePath);
-				}
-
-				var iconPath = Path.combine(targetDirectory, "obj/icon.ico");
-
-				if (IconHelper.createWindowsIcon(icons, iconPath) && System.hostPlatform == WINDOWS)
-				{
-					var templates = [Haxelib.getPath(new Haxelib(#if lime "lime" #else "hxp" #end)) + "/templates"].concat(project.templatePaths);
-					System.runCommand("", System.findTemplate(templates, "bin/ReplaceVistaIcon.exe"), [executablePath, iconPath, "1"], true, true);
 				}
 			}
 		}
@@ -1025,6 +1024,17 @@ class WindowsPlatform extends PlatformTarget
 		}
 		else if (targetType == "cpp")
 		{
+			var icons = project.icons;
+
+			if (icons.length == 0)
+			{
+				icons = [new Icon(System.findTemplate(project.templatePaths, "default/icon.svg"))];
+			}
+
+			var iconPath = Path.combine(targetDirectory, "obj/icon.ico");
+			System.mkdir(Path.directory(iconPath));
+			context.HAS_ICON = IconHelper.createWindowsIcon(icons, iconPath);
+
 			ProjectHelper.recursiveSmartCopyTemplate(project, "windows/resource", targetDirectory + "/obj", context);
 
 			if (project.targetFlags.exists("static"))
