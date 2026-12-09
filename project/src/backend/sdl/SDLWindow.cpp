@@ -10,6 +10,32 @@
 #include <SDL_syswm.h>
 #include <Windows.h>
 #undef CreateWindow
+#if !defined(HX_WINRT)
+typedef HRESULT (WINAPI *PFN_LimeDwmFlush) ();
+static bool CallLimeDwmFlushSafe () {
+	static PFN_LimeDwmFlush pfnDwmFlush = nullptr;
+	static bool resolved = false;
+	static bool disabled = false;
+	if (disabled) return false;
+	if (!resolved) {
+		resolved = true;
+		HMODULE hDwm = GetModuleHandleW (L"dwmapi.dll");
+		if (hDwm == nullptr) hDwm = LoadLibraryW (L"dwmapi.dll");
+		if (hDwm != nullptr) {
+			pfnDwmFlush = reinterpret_cast<PFN_LimeDwmFlush> (GetProcAddress (hDwm, "DwmFlush"));
+		}
+		if (pfnDwmFlush == nullptr) {
+			disabled = true;
+			return false;
+		}
+	}
+	if (FAILED (pfnDwmFlush ())) {
+		disabled = true;
+		return false;
+	}
+	return true;
+}
+#endif
 #endif
 
 
@@ -531,6 +557,14 @@ namespace lime {
 
 			if (renderThread.IsRunning() && OpenGLBindings::isMultiThreaded) {
 			renderThread.PushCommand ([this] () {
+				#if defined(HX_WINDOWS) && !defined(HX_WINRT)
+				if (RenderThread::dwmWindowedSyncActive.load (std::memory_order_acquire)
+					&& !renderThread.IsPaused ()
+					&& renderThread.GetSwapInterval () == 0) {
+					glFlush ();
+					CallLimeDwmFlushSafe ();
+				}
+				#endif
 				SDL_GL_SwapWindow (sdlWindow);
 				PerformanceMonitor::Instance().EndFrame();
 			});

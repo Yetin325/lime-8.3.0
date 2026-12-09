@@ -7,6 +7,10 @@
 #include <chrono>
 #include <cstdlib>
 
+#if defined(HX_WINDOWS) && !defined(HX_WINRT)
+#include <windows.h>
+#endif
+
 #ifdef HXCPP_TRACY
 #include <hx/TelemetryTracy.h>
 
@@ -15,8 +19,26 @@
 
 namespace lime { 
 
+    std::atomic<int> RenderThread::effectiveMaxPendingFrames(RenderThread::MaxPendingFrames);
+    std::atomic<bool> RenderThread::dwmWindowedSyncActive(false);
     std::atomic<int> RenderThread::activePendingFrames(0);
     std::atomic<bool> RenderThread::hasPendingRenderRequest(false);
+
+    #if defined(HX_WINDOWS) && !defined(HX_WINRT)
+    typedef HANDLE (WINAPI *PFN_RT_AvSetMmThreadCharacteristicsW)(LPCWSTR, LPDWORD);
+    static void EnableRenderThreadGamePriority() {
+        HMODULE hAvrt = GetModuleHandleW(L"avrt.dll");
+        if (hAvrt == nullptr) hAvrt = LoadLibraryW(L"avrt.dll");
+        if (hAvrt != nullptr) {
+            auto pfn = reinterpret_cast<PFN_RT_AvSetMmThreadCharacteristicsW>(
+                GetProcAddress(hAvrt, "AvSetMmThreadCharacteristicsW"));
+            if (pfn != nullptr) {
+                DWORD taskIndex = 0;
+                pfn(L"Games", &taskIndex);
+            }
+        }
+    }
+    #endif
 
     RenderThread::RenderThread() : window(nullptr), context(nullptr), workerThread(nullptr), running(false), paused(false), contextHeld(false), swapInterval(1), workerWaiting(false), mainWaiting(false) {
         currentFrame = new Frame();
@@ -219,6 +241,9 @@ namespace lime {
         #ifdef HXCPP_TRACY
         tracy::SetThreadName("Render Thread");
         #endif
+        #if defined(HX_WINDOWS) && !defined(HX_WINRT)
+        EnableRenderThreadGamePriority();
+        #endif
 
         threadId = std::this_thread::get_id(); 
         const char* perfTraceValue = std::getenv("NOVAGC_PERF_TRACE");
@@ -374,18 +399,18 @@ namespace lime {
                 }
             }
             
-            if (hasPendingRenderRequest) {
+            if (hasPendingRenderRequest.load(std::memory_order_acquire)) {
                 SDL_Event event;
                 SDL_UserEvent userevent;
                 userevent.type = SDL_USEREVENT;
                 userevent.code = 1; 
-                userevent.data1 = NULL;
+                userevent.data1 = reinterpret_cast<void*>(1);
                 userevent.data2 = NULL;
                 event.type = SDL_USEREVENT;
                 event.user = userevent;
                 
                 if (SDL_PushEvent(&event) == 1) {
-                    hasPendingRenderRequest = false;
+                    hasPendingRenderRequest.store(false, std::memory_order_release);
                 } else {
                     std::this_thread::yield();
                 }

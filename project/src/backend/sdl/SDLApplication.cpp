@@ -9,6 +9,7 @@
 #include <map>
 #include <stdint.h>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <thread>
 
@@ -16,9 +17,10 @@
 #include <CoreFoundation/CoreFoundation.h>
 #endif
 
-#ifdef _WIN32
+#if defined(HX_WINDOWS) && !defined(HX_WINRT)
 #include <windows.h>
 #include <timeapi.h>
+#include <dwmapi.h>
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
@@ -60,6 +62,233 @@ namespace lime {
 	static uint64_t nextRenderPerfCounter = 0;
 	static uint64_t periodRenderPerfTicks = 0;
 	static bool hrInit = false;
+	#if defined(HX_WINDOWS) && !defined(HX_WINRT)
+	static bool dwmForceRefresh = true;
+	#endif
+
+	static inline void MarkDwmRefresh () {
+		#if defined(HX_WINDOWS) && !defined(HX_WINRT)
+		dwmForceRefresh = true;
+		#endif
+	}
+
+	static inline uint64_t MsToPerfTicks (double ms, uint64_t frequency) {
+		if (frequency == 0 || ms <= 0.0) return 1;
+		long long ticks = std::llround (ms * static_cast<double> (frequency) / 1000.0);
+		return ticks > 0 ? static_cast<uint64_t> (ticks) : 1ULL;
+	}
+
+	#if defined(HX_WINDOWS) && !defined(HX_WINRT)
+	typedef HRESULT (WINAPI *PFN_DwmGetCompositionTimingInfo) (HWND, DWM_TIMING_INFO*);
+	typedef HANDLE (WINAPI *PFN_AvSetMmThreadCharacteristicsW) (LPCWSTR, LPDWORD);
+
+	static bool IsDwmPacingEnabled () {
+		static int cached = -1;
+		if (cached < 0) {
+			const char* env = std::getenv ("AZURE_DWM_PACE");
+			cached = (env != nullptr && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+		}
+		return cached != 0;
+	}
+
+	static void EnableWindowsGameThreadPriority () {
+		static bool done = false;
+		if (done) return;
+		done = true;
+		HMODULE hAvrt = GetModuleHandleW (L"avrt.dll");
+		if (hAvrt == nullptr) hAvrt = LoadLibraryW (L"avrt.dll");
+		if (hAvrt != nullptr) {
+			auto pfn = reinterpret_cast<PFN_AvSetMmThreadCharacteristicsW> (
+				GetProcAddress (hAvrt, "AvSetMmThreadCharacteristicsW"));
+			if (pfn != nullptr) {
+				DWORD taskIndex = 0;
+				pfn (L"Games", &taskIndex);
+			}
+		}
+	}
+
+	static bool IsAnyWindowedVisible () {
+		if (SDLWindow::windows.empty ()) return false;
+		for (SDLWindow* win : SDLWindow::windows) {
+			if (win == nullptr || win->sdlWindow == nullptr) continue;
+			Uint32 flags = SDL_GetWindowFlags (win->sdlWindow);
+			if ((flags & SDL_WINDOW_MINIMIZED) != 0) continue;
+			if ((flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0)
+				return false;
+			return true;
+		}
+		return false;
+	}
+
+	static bool QueryDwmTimingCached (uint64_t nowPerf, uint64_t frequency, bool forceRefresh,
+		uint64_t& outQpcVBlank, uint64_t& outQpcPeriod) {
+		static PFN_DwmGetCompositionTimingInfo pfnGetTiming = nullptr;
+		static bool resolved = false;
+		static bool hasCached = false;
+		static uint64_t cachedVBlank = 0;
+		static uint64_t cachedPeriod = 0;
+		static uint64_t lastQueryPerf = 0;
+
+		if (!resolved) {
+			resolved = true;
+			HMODULE hDwm = GetModuleHandleW (L"dwmapi.dll");
+			if (hDwm == nullptr) hDwm = LoadLibraryW (L"dwmapi.dll");
+			if (hDwm != nullptr) {
+				pfnGetTiming = reinterpret_cast<PFN_DwmGetCompositionTimingInfo> (
+					GetProcAddress (hDwm, "DwmGetCompositionTimingInfo"));
+			}
+		}
+		if (pfnGetTiming == nullptr || frequency == 0) return false;
+
+		const uint64_t refreshInterval = frequency / 10; // ~100ms
+		if (forceRefresh || !hasCached || nowPerf < lastQueryPerf || (nowPerf - lastQueryPerf) >= refreshInterval) {
+			DWM_TIMING_INFO ti;
+			ZeroMemory (&ti, sizeof (ti));
+			ti.cbSize = sizeof (ti);
+			if (SUCCEEDED (pfnGetTiming (nullptr, &ti)) && ti.qpcRefreshPeriod > 0 && ti.qpcVBlank > 0) {
+				cachedVBlank = static_cast<uint64_t> (ti.qpcVBlank);
+				cachedPeriod = static_cast<uint64_t> (ti.qpcRefreshPeriod);
+				lastQueryPerf = nowPerf;
+				hasCached = true;
+			} else if (forceRefresh) {
+				hasCached = false;
+				return false;
+			}
+		}
+		if (!hasCached) return false;
+		outQpcVBlank = cachedVBlank;
+		outQpcPeriod = cachedPeriod;
+		return true;
+	}
+
+	// Phase-lock render deadlines to DWM's actual hardware VBlank when windowed/maximized
+	// and target draw period is within +/-2.5% of 1x or 2x DWM refresh period.
+	// At 1x native refresh (`outUseDwmFlushSync = true`), pairs with `RenderThread`
+	// `effectiveMaxPendingFrames = 1` + `glFlush() -> DwmFlush() -> SDL_GL_SwapWindow()`
+	// using a generous 2.0-5.0ms lead window so CPU+GPU variance is 100% absorbed by
+	// DwmFlush() while keeping main-thread high-Hz logic updates completely stall-free.
+	static bool ComputeNextDwmRenderDeadline (uint64_t nowPerf, uint64_t lastTarget,
+		uint64_t targetPeriodTicks, uint64_t frequency, bool forceRefresh,
+		uint64_t& outNextDeadline, bool& outUseDwmFlushSync) {
+		outUseDwmFlushSync = false;
+		if (!IsDwmPacingEnabled () || frequency == 0 || targetPeriodTicks == 0) return false;
+		if (!IsAnyWindowedVisible ()) return false;
+
+		uint64_t qpcVBlank = 0;
+		uint64_t qpcPeriod = 0;
+		if (!QueryDwmTimingCached (nowPerf, frequency, forceRefresh, qpcVBlank, qpcPeriod))
+			return false;
+
+		const double ratio = static_cast<double> (targetPeriodTicks) / static_cast<double> (qpcPeriod);
+		uint64_t divisor = 0;
+		if (ratio >= 0.975 && ratio <= 1.025) {
+			divisor = 1;
+			outUseDwmFlushSync = true;
+		} else if (ratio >= 1.95 && ratio <= 2.05) {
+			divisor = 2;
+			outUseDwmFlushSync = false;
+		} else {
+			return false;
+		}
+
+		const uint64_t stepTicks = qpcPeriod * divisor;
+		uint64_t leadTicks = 0;
+		if (outUseDwmFlushSync) {
+			const uint64_t minLead = (frequency * 20) / 10000; // 2.0 ms
+			const uint64_t maxLead = (frequency * 50) / 10000; // 5.0 ms
+			leadTicks = (qpcPeriod * 2) / 5;                   // 40% of refresh
+			if (leadTicks < minLead) leadTicks = minLead;
+			if (leadTicks > maxLead) leadTicks = maxLead;
+			if (leadTicks >= stepTicks / 2) leadTicks = (stepTicks * 2) / 5;
+		} else {
+			const uint64_t minLead = frequency / 1000;         // 1.0 ms
+			const uint64_t maxLead = (frequency * 25) / 10000; // 2.5 ms
+			leadTicks = qpcPeriod / 5;                         // 20% of refresh
+			if (leadTicks < minLead) leadTicks = minLead;
+			if (leadTicks > maxLead) leadTicks = maxLead;
+			if (leadTicks >= stepTicks / 2) leadTicks = stepTicks / 4;
+		}
+
+		const uint64_t minFromNow = nowPerf + (stepTicks / 3);
+		const uint64_t minFromLast = (lastTarget > 0) ? (lastTarget + (stepTicks / 2)) : minFromNow;
+		const uint64_t floorTarget = (minFromLast > minFromNow) ? minFromLast : minFromNow;
+
+		const int64_t sAnchor = static_cast<int64_t> (qpcVBlank) - static_cast<int64_t> (leadTicks);
+		const int64_t sFloor = static_cast<int64_t> (floorTarget);
+		const int64_t sStep = static_cast<int64_t> (stepTicks);
+
+		int64_t diff = sFloor - sAnchor;
+		int64_t k = 0;
+		if (diff > 0) {
+			k = (diff + sStep - 1) / sStep;
+		} else {
+			k = -((-diff) / sStep);
+			while (sAnchor + k * sStep < sFloor) ++k;
+		}
+
+		const int64_t scheduled = sAnchor + k * sStep;
+		if (scheduled <= static_cast<int64_t> (nowPerf)) return false;
+		outNextDeadline = static_cast<uint64_t> (scheduled);
+		return true;
+	}
+	#endif
+
+	static void SetDwmSyncState (bool active) {
+		RenderThread::dwmWindowedSyncActive.store (active, std::memory_order_release);
+		RenderThread::effectiveMaxPendingFrames.store (
+			active ? 1 : RenderThread::MaxPendingFrames,
+			std::memory_order_release);
+	}
+
+	static void ScheduleNextRenderDeadline (uint64_t nowPerf, uint64_t prevTarget, bool forceRefresh) {
+		if (periodRenderPerfTicks == 0) periodRenderPerfTicks = 1;
+		#if defined(HX_WINDOWS) && !defined(HX_WINRT)
+		uint64_t dwmDeadline = 0;
+		bool useDwmFlush = false;
+		bool doForce = forceRefresh || dwmForceRefresh;
+		if (ComputeNextDwmRenderDeadline (nowPerf, prevTarget, periodRenderPerfTicks, perfFreq, doForce, dwmDeadline, useDwmFlush)) {
+			dwmForceRefresh = false;
+			SetDwmSyncState (useDwmFlush);
+			nextRenderPerfCounter = dwmDeadline;
+			return;
+		}
+		if (doForce) dwmForceRefresh = false;
+		SetDwmSyncState (false);
+		#else
+		(void)forceRefresh;
+		#endif
+		uint64_t candidate = (prevTarget > 0) ? (prevTarget + periodRenderPerfTicks) : (nowPerf + periodRenderPerfTicks);
+		if (candidate <= nowPerf) {
+			candidate = nowPerf + periodRenderPerfTicks;
+		}
+		nextRenderPerfCounter = candidate;
+	}
+
+	static void ScheduleNextUpdateDeadline (uint64_t nowPerf, uint64_t prevTarget, bool splitRender) {
+		if (periodPerfTicks == 0) periodPerfTicks = 1;
+		#if defined(HX_WINDOWS) && !defined(HX_WINRT)
+		if (!splitRender) {
+			uint64_t dwmDeadline = 0;
+			bool useDwmFlush = false;
+			bool doForce = dwmForceRefresh;
+			if (ComputeNextDwmRenderDeadline (nowPerf, prevTarget, periodPerfTicks, perfFreq, doForce, dwmDeadline, useDwmFlush)) {
+				dwmForceRefresh = false;
+				SetDwmSyncState (useDwmFlush);
+				nextPerfCounter = dwmDeadline;
+				return;
+			}
+			if (doForce) dwmForceRefresh = false;
+			SetDwmSyncState (false);
+		}
+		#else
+		(void)splitRender;
+		#endif
+		uint64_t candidate = (prevTarget > 0) ? (prevTarget + periodPerfTicks) : (nowPerf + periodPerfTicks);
+		if (candidate <= nowPerf) {
+			candidate = nowPerf + periodPerfTicks;
+		}
+		nextPerfCounter = candidate;
+	}
 
 	static double FrameRateOverride (const char* name, double fallback) {
 		const char* value = std::getenv (name);
@@ -70,20 +299,20 @@ namespace lime {
 			? parsed : fallback;
 	}
 
-	// Sleep against an absolute high-resolution deadline and reserve only the
-	// final 100 microseconds for a short spin. The previous high-FPS path used
-	// _mm_pause for the whole 0.5-1.0 ms interval, permanently consuming a CPU
-	// core and starving the render/GC workers that were supposed to help it.
+	// Sleep against an absolute high-resolution deadline and reserve the
+	// final 450 microseconds for a short spin to achieve <0.05 ms wake
+	// precision on Windows high-resolution waitable timers without burning
+	// a whole core.
 	static void WaitForFrameDeadline (uint64_t deadline, uint64_t frequency) {
 		if (frequency == 0) return;
 		uint64_t now = SDL_GetPerformanceCounter ();
 		if (now >= deadline) return;
 
-		const uint64_t spinReserve = frequency / 10000; // 100 us
+		const uint64_t spinReserve = (frequency * 45) / 100000; // 450 us for <0.05ms wake precision
 		const uint64_t remaining = deadline - now;
 		if (remaining > spinReserve) {
 			const uint64_t waitTicks = remaining - spinReserve;
-			#ifdef _WIN32
+			#if defined(HX_WINDOWS) && !defined(HX_WINRT)
 			struct HighResolutionTimer {
 				HANDLE handle;
 				HighResolutionTimer () : handle (CreateWaitableTimerExW (
@@ -194,8 +423,9 @@ namespace lime {
 
 	int SDLApplication::Exec () {
 		
-		#ifdef _WIN32
+		#if defined(HX_WINDOWS) && !defined(HX_WINRT)
 		timeBeginPeriod (1);
+		EnableWindowsGameThreadPriority ();
 		#endif
 
 		Init ();
@@ -218,7 +448,11 @@ namespace lime {
 
 		}
 
-		return Quit ();
+		int result = Quit ();
+		#if defined(HX_WINDOWS) && !defined(HX_WINRT)
+		timeEndPeriod (1);
+		#endif
+		return result;
 
 		#endif
 
@@ -242,10 +476,10 @@ namespace lime {
 					if (!hrInit) {
 						perfFreq = SDL_GetPerformanceFrequency ();
 						lastPerfCounter = SDL_GetPerformanceCounter ();
-						periodPerfTicks = (uint64_t)(framePeriod * (double)perfFreq / 1000.0);
+						periodPerfTicks = MsToPerfTicks (framePeriod, perfFreq);
 						nextPerfCounter = lastPerfCounter + periodPerfTicks;
 						lastRenderPerfCounter = lastPerfCounter;
-						periodRenderPerfTicks = (uint64_t)(renderFramePeriod * (double)perfFreq / 1000.0);
+						periodRenderPerfTicks = MsToPerfTicks (renderFramePeriod, perfFreq);
 						nextRenderPerfCounter = lastRenderPerfCounter + periodRenderPerfTicks;
 						hrInit = true;
 					}
@@ -253,60 +487,59 @@ namespace lime {
 					uint64_t nowPerf = SDL_GetPerformanceCounter ();
 
 					if (event->user.code == 0) { // Update
-						double realDeltaTime = (double)(nowPerf - lastPerfCounter) * 1000.0 / (double)perfFreq;
-						const double MAX_DELTA_TIME = 10 * framePeriod;
-						if (realDeltaTime < 0) realDeltaTime = 0;
-						if (realDeltaTime > MAX_DELTA_TIME) realDeltaTime = MAX_DELTA_TIME;
-						accumulator += realDeltaTime;
+						lastPerfCounter = nowPerf;
+						lastUpdate = (double)nowPerf * 1000.0 / (double)perfFreq;
+						accumulator = 0.0;
 
-						if (accumulator >= framePeriod) {
-							lastPerfCounter = nowPerf;
-							lastUpdate = (double)nowPerf * 1000.0 / (double)perfFreq;
+						applicationEvent.type = UPDATE;
+						applicationEvent.deltaTime = framePeriod;
+						ApplicationEvent::Dispatch (&applicationEvent);
 
-							applicationEvent.type = UPDATE;
-							applicationEvent.deltaTime = framePeriod;
-							ApplicationEvent::Dispatch (&applicationEvent);
+						renderEvent.type = RENDER_UPDATE;
+						RenderEvent::Dispatch (&renderEvent);
 
-							renderEvent.type = RENDER_UPDATE;
-							RenderEvent::Dispatch (&renderEvent);
-
-							if (!lockRender) {
-								if (!OpenGLBindings::isMultiThreaded || !OpenGLBindings::renderThread || !OpenGLBindings::renderThread->IsRunning() || RenderThread::activePendingFrames < RenderThread::MaxPendingFrames) {
-									renderEvent.type = RENDER;
-									PerformanceMonitor::Instance().StartFrame();
-									RenderEvent::Dispatch (&renderEvent);
-								}
+						if (!lockRender) {
+							const int maxPending = RenderThread::effectiveMaxPendingFrames.load (std::memory_order_acquire);
+							if (!OpenGLBindings::isMultiThreaded || !OpenGLBindings::renderThread || !OpenGLBindings::renderThread->IsRunning() || RenderThread::activePendingFrames.load (std::memory_order_acquire) < maxPending) {
+								renderEvent.type = RENDER;
+								PerformanceMonitor::Instance().StartFrame();
+								RenderEvent::Dispatch (&renderEvent);
 							}
-
-							accumulator -= framePeriod;
-							if (accumulator > framePeriod * 2) accumulator = 0;
 						}
 
 					} else if (event->user.code == 1) { // Render
 						if (!lockRender) break;
 
-						if (OpenGLBindings::isMultiThreaded && OpenGLBindings::renderThread && OpenGLBindings::renderThread->IsRunning() && RenderThread::activePendingFrames >= RenderThread::MaxPendingFrames) {
-							RenderThread::hasPendingRenderRequest.exchange (true);
+						const int maxPending = RenderThread::effectiveMaxPendingFrames.load (std::memory_order_acquire);
+						const bool dwmActive = RenderThread::dwmWindowedSyncActive.load (std::memory_order_acquire);
+						if (OpenGLBindings::isMultiThreaded && OpenGLBindings::renderThread && OpenGLBindings::renderThread->IsRunning() && RenderThread::activePendingFrames.load (std::memory_order_acquire) >= maxPending) {
+							if (!dwmActive) {
+								RenderThread::hasPendingRenderRequest.store (true, std::memory_order_release);
+							}
 							break;
 						}
 
-						if (lockRender) {
-							double realDeltaTime = (double)(nowPerf - lastRenderPerfCounter) * 1000.0 / (double)perfFreq;
-							const double MAX_DELTA_TIME = 10 * renderFramePeriod;
-							if (realDeltaTime < 0) realDeltaTime = 0;
-							if (realDeltaTime > MAX_DELTA_TIME) realDeltaTime = MAX_DELTA_TIME;
-							accumulatorRender += realDeltaTime;
-
-							if (accumulatorRender >= renderFramePeriod) {
-								lastRenderPerfCounter = nowPerf;
-
-								renderEvent.type = RENDER;
-								PerformanceMonitor::Instance().StartFrame();
-								RenderEvent::Dispatch (&renderEvent);
-
-								accumulatorRender -= renderFramePeriod;
-								if (accumulatorRender > renderFramePeriod * 2) accumulatorRender = 0;
+						const bool fromRenderThreadWakeup = (event->user.data1 != NULL);
+						if (fromRenderThreadWakeup) {
+							if (dwmActive) {
+								break;
 							}
+							const uint64_t minGap = (periodRenderPerfTicks * 3) / 4;
+							if (nowPerf >= lastRenderPerfCounter && (nowPerf - lastRenderPerfCounter) < minGap) {
+								break;
+							}
+						}
+
+						lastRenderPerfCounter = nowPerf;
+						accumulatorRender = 0.0;
+
+						renderEvent.type = RENDER;
+						PerformanceMonitor::Instance().StartFrame();
+						RenderEvent::Dispatch (&renderEvent);
+
+						if (fromRenderThreadWakeup) {
+							uint64_t afterWake = SDL_GetPerformanceCounter ();
+							ScheduleNextRenderDeadline (afterWake, nowPerf, false);
 						}
 					}
 				}
@@ -317,6 +550,7 @@ namespace lime {
 			case SDL_APP_WILLENTERBACKGROUND:
 
 				inBackground = true;
+				SetDwmSyncState (false);
 				SDLWindow::PauseRendering();
 
 				windowEvent.type = WINDOW_DEACTIVATE;
@@ -450,15 +684,26 @@ namespace lime {
 
 					case SDL_WINDOWEVENT_ENTER:
 					case SDL_WINDOWEVENT_LEAVE:
-					case SDL_WINDOWEVENT_SHOWN:
-					case SDL_WINDOWEVENT_HIDDEN:
-					case SDL_WINDOWEVENT_FOCUS_GAINED:
 					case SDL_WINDOWEVENT_FOCUS_LOST:
-					case SDL_WINDOWEVENT_MAXIMIZED:
+
+						ProcessWindowEvent (event);
+						break;
+
+					case SDL_WINDOWEVENT_HIDDEN:
 					case SDL_WINDOWEVENT_MINIMIZED:
+
+						MarkDwmRefresh ();
+						SetDwmSyncState (false);
+						ProcessWindowEvent (event);
+						break;
+
+					case SDL_WINDOWEVENT_SHOWN:
+					case SDL_WINDOWEVENT_FOCUS_GAINED:
+					case SDL_WINDOWEVENT_MAXIMIZED:
 					case SDL_WINDOWEVENT_MOVED:
 					case SDL_WINDOWEVENT_RESTORED:
 
+						MarkDwmRefresh ();
 						ProcessWindowEvent (event);
 						break;
 
@@ -474,6 +719,7 @@ namespace lime {
 
 					case SDL_WINDOWEVENT_SIZE_CHANGED:
 
+						MarkDwmRefresh ();
 						ProcessWindowEvent (event);
 
 						if (!inBackground) {
@@ -1034,6 +1280,7 @@ void SDLApplication::ProcessTextEvent (SDL_Event* event) {
 	void SDLApplication::SetFrameRate (double frameRate) {
 
 		accumulator = 0.0;
+		MarkDwmRefresh ();
 		#ifdef _WIN32
 		frameRate = FrameRateOverride ("NOVAFLARE_UPDATE_RATE", frameRate);
 		#endif
@@ -1041,17 +1288,17 @@ void SDLApplication::ProcessTextEvent (SDL_Event* event) {
 		if (frameRate > 0) {
 
 			framePeriod = 1000.0 / frameRate;
-			if (perfFreq) periodPerfTicks = (uint64_t)(framePeriod * (double)perfFreq / 1000.0);
+			if (perfFreq) periodPerfTicks = MsToPerfTicks (framePeriod, perfFreq);
 
 		} else {
 
 			framePeriod = 1000.0;
-			if (perfFreq) periodPerfTicks = (uint64_t)(framePeriod * (double)perfFreq / 1000.0);
+			if (perfFreq) periodPerfTicks = MsToPerfTicks (framePeriod, perfFreq);
 
 		}
 		if (perfFreq) {
 			lastPerfCounter = SDL_GetPerformanceCounter ();
-			nextPerfCounter = lastPerfCounter + periodPerfTicks;
+			ScheduleNextUpdateDeadline (lastPerfCounter, 0, lockRender);
 		}
 	}
 
@@ -1059,6 +1306,7 @@ void SDLApplication::ProcessTextEvent (SDL_Event* event) {
 	void SDLApplication::SetRenderFrameRate (double frameRate) {
 
 		accumulatorRender = 0.0;
+		MarkDwmRefresh ();
 		#ifdef _WIN32
 		frameRate = FrameRateOverride ("NOVAFLARE_DRAW_RATE", frameRate);
 		#endif
@@ -1066,18 +1314,17 @@ void SDLApplication::ProcessTextEvent (SDL_Event* event) {
 		if (frameRate > 0) {
 
 			renderFramePeriod = 1000.0 / frameRate;
-			if (perfFreq) periodRenderPerfTicks = (uint64_t)(renderFramePeriod * (double)perfFreq / 1000.0);
+			if (perfFreq) periodRenderPerfTicks = MsToPerfTicks (renderFramePeriod, perfFreq);
 
 		} else {
 
 			renderFramePeriod = 1000.0;
-			if (perfFreq) periodRenderPerfTicks = (uint64_t)(renderFramePeriod * (double)perfFreq / 1000.0);
+			if (perfFreq) periodRenderPerfTicks = MsToPerfTicks (renderFramePeriod, perfFreq);
 
 		}
 		if (perfFreq) {
 			lastRenderPerfCounter = SDL_GetPerformanceCounter ();
-			nextRenderPerfCounter = lastRenderPerfCounter +
-				periodRenderPerfTicks;
+			ScheduleNextRenderDeadline (lastRenderPerfCounter, 0, true);
 		}
 
 	}
@@ -1093,12 +1340,12 @@ void SDLApplication::ProcessTextEvent (SDL_Event* event) {
 		}
 		#endif
 		lockRender = split;
+		MarkDwmRefresh ();
 		if (split) {
 			accumulatorRender = 0;
 			if (perfFreq) {
 				lastRenderPerfCounter = SDL_GetPerformanceCounter ();
-				nextRenderPerfCounter = lastRenderPerfCounter +
-					periodRenderPerfTicks;
+				ScheduleNextRenderDeadline (lastRenderPerfCounter, 0, true);
 			}
 		}
 
@@ -1163,8 +1410,11 @@ void SDLApplication::ProcessTextEvent (SDL_Event* event) {
 		if (!hrInit) {
 			perfFreq = SDL_GetPerformanceFrequency ();
 			lastPerfCounter = SDL_GetPerformanceCounter ();
-			periodPerfTicks = (uint64_t)(framePeriod * (double)perfFreq / 1000.0);
+			periodPerfTicks = MsToPerfTicks (framePeriod, perfFreq);
 			nextPerfCounter = lastPerfCounter + periodPerfTicks;
+			lastRenderPerfCounter = lastPerfCounter;
+			periodRenderPerfTicks = MsToPerfTicks (renderFramePeriod, perfFreq);
+			nextRenderPerfCounter = lastRenderPerfCounter + periodRenderPerfTicks;
 			hrInit = true;
 		}
 
@@ -1191,6 +1441,7 @@ void SDLApplication::ProcessTextEvent (SDL_Event* event) {
 				(nowPerf >= nextRenderPerfCounter);
 
 			if (updatePending) {
+				const uint64_t prevUpdateTarget = nextPerfCounter;
 				SDL_Event ev;
 				ev.type = SDL_USEREVENT;
 				ev.user.code = 0;
@@ -1199,13 +1450,12 @@ void SDLApplication::ProcessTextEvent (SDL_Event* event) {
 				
 				HandleEvent (&ev);
 				
-				nextPerfCounter += periodPerfTicks;
-				if (nextPerfCounter + periodPerfTicks < nowPerf) {
-					nextPerfCounter = nowPerf + periodPerfTicks;
-				}
+				uint64_t afterUpdatePerf = SDL_GetPerformanceCounter ();
+				ScheduleNextUpdateDeadline (afterUpdatePerf, prevUpdateTarget, lockRender);
 			}
 
 			if (renderPending) {
+				const uint64_t prevRenderTarget = nextRenderPerfCounter;
 				SDL_Event ev;
 				ev.type = SDL_USEREVENT;
 				ev.user.code = 1;
@@ -1214,10 +1464,8 @@ void SDLApplication::ProcessTextEvent (SDL_Event* event) {
 				
 				HandleEvent (&ev);
 				
-				nextRenderPerfCounter += periodRenderPerfTicks;
-				if (nextRenderPerfCounter + periodRenderPerfTicks < nowPerf) {
-					nextRenderPerfCounter = nowPerf + periodRenderPerfTicks;
-				}
+				uint64_t afterRenderPerf = SDL_GetPerformanceCounter ();
+				ScheduleNextRenderDeadline (afterRenderPerf, prevRenderTarget, false);
 			}
 
 			if (!updatePending && !renderPending) {

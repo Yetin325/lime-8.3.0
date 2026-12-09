@@ -208,11 +208,15 @@ namespace lime {
 
         bool IsRenderThread();
         bool IsRunning() { return running; }
+        bool IsPaused() const { return paused.load(std::memory_order_acquire); }
+        int GetSwapInterval() const { return swapInterval.load(std::memory_order_acquire); }
         void MakeCurrent();
         void SetSwapInterval(int interval);
         bool WaitForContext(bool held, int timeoutMS);
         
         static constexpr int MaxPendingFrames = 2;
+        static std::atomic<int> effectiveMaxPendingFrames;
+        static std::atomic<bool> dwmWindowedSyncActive;
         static std::atomic<int> activePendingFrames;
         static std::atomic<bool> hasPendingRenderRequest;
         std::atomic<bool> contextHeld;
