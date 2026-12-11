@@ -107,14 +107,26 @@ namespace lime {
 		}
 	}
 
-	static bool IsAnyWindowedVisible () {
+	static bool IsDwmPacingEligible (int& outDisplayHz) {
+		outDisplayHz = 0;
 		if (SDLWindow::windows.empty ()) return false;
 		for (SDLWindow* win : SDLWindow::windows) {
 			if (win == nullptr || win->sdlWindow == nullptr) continue;
 			Uint32 flags = SDL_GetWindowFlags (win->sdlWindow);
 			if ((flags & SDL_WINDOW_MINIMIZED) != 0) continue;
-			if ((flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0)
+			// Skip only true mode-switching exclusive fullscreen (`SDL_WINDOW_FULLSCREEN`
+			// without the `_DESKTOP` bit). Borderless desktop fullscreen (`SDL_WINDOW_FULLSCREEN_DESKTOP`,
+			// used by F11) runs on the desktop VBlank clock and needs DWM VBlank phase-lock +
+			// DwmFlush() to avoid beat-frequency judder and multi-frame queue bursts.
+			if ((flags & SDL_WINDOW_FULLSCREEN_DESKTOP) == SDL_WINDOW_FULLSCREEN)
 				return false;
+
+			int displayIdx = SDL_GetWindowDisplayIndex (win->sdlWindow);
+			if (displayIdx >= 0) {
+				SDL_DisplayMode dm;
+				if (SDL_GetCurrentDisplayMode (displayIdx, &dm) == 0 && dm.refresh_rate > 0)
+					outDisplayHz = dm.refresh_rate;
+			}
 			return true;
 		}
 		return false;
@@ -161,8 +173,9 @@ namespace lime {
 		return true;
 	}
 
-	// Phase-lock render deadlines to DWM's actual hardware VBlank when windowed/maximized
-	// and target draw period is within +/-2.5% of 1x or 2x DWM refresh period.
+	// Phase-lock render deadlines to DWM's actual hardware VBlank when windowed, maximized,
+	// or borderless desktop fullscreen (`SDL_WINDOW_FULLSCREEN_DESKTOP`) and target draw period
+	// is within +/-2.5% of 1x or 2x DWM refresh period (matching the active monitor's refresh rate).
 	// At 1x native refresh (`outUseDwmFlushSync = true`), pairs with `RenderThread`
 	// `effectiveMaxPendingFrames = 1` + `glFlush() -> DwmFlush() -> SDL_GL_SwapWindow()`
 	// using a generous 2.0-5.0ms lead window so CPU+GPU variance is 100% absorbed by
@@ -172,12 +185,23 @@ namespace lime {
 		uint64_t& outNextDeadline, bool& outUseDwmFlushSync) {
 		outUseDwmFlushSync = false;
 		if (!IsDwmPacingEnabled () || frequency == 0 || targetPeriodTicks == 0) return false;
-		if (!IsAnyWindowedVisible ()) return false;
+		int displayHz = 0;
+		if (!IsDwmPacingEligible (displayHz)) return false;
 
 		uint64_t qpcVBlank = 0;
 		uint64_t qpcPeriod = 0;
 		if (!QueryDwmTimingCached (nowPerf, frequency, forceRefresh, qpcVBlank, qpcPeriod))
 			return false;
+
+		// Multi-monitor safety: if the window is on a monitor whose refresh rate differs
+		// from DWM's composition clock (e.g. 144Hz secondary + 60Hz primary), do not throttle
+		// it to the wrong monitor's DWM VBlank.
+		if (displayHz > 0) {
+			const double dwmHz = static_cast<double> (frequency) / static_cast<double> (qpcPeriod);
+			const double relDiff = std::fabs (dwmHz - static_cast<double> (displayHz)) / static_cast<double> (displayHz);
+			if (relDiff > 0.035)
+				return false;
+		}
 
 		const double ratio = static_cast<double> (targetPeriodTicks) / static_cast<double> (qpcPeriod);
 		uint64_t divisor = 0;
@@ -233,10 +257,19 @@ namespace lime {
 	}
 	#endif
 
-	static void SetDwmSyncState (bool active) {
+	static void SetDwmSyncState (bool active, uint64_t pacedPeriodTicks = 0) {
 		RenderThread::dwmWindowedSyncActive.store (active, std::memory_order_release);
+		bool lowLatencyQueue = active;
+		if (!lowLatencyQueue && perfFreq > 0 && pacedPeriodTicks > 0) {
+			// Even when drawFramerate doesn't match 1x DWM Hz (e.g. 120 FPS on 165Hz or
+			// mixed-Hz dual monitors), capping in-flight frames to 1 at <= 240 FPS prevents
+			// 3-frame RenderThread queue pileups and visible frame-pacing bursts.
+			const uint64_t ticks245Hz = perfFreq / 245;
+			if (pacedPeriodTicks >= ticks245Hz)
+				lowLatencyQueue = true;
+		}
 		RenderThread::effectiveMaxPendingFrames.store (
-			active ? 1 : RenderThread::MaxPendingFrames,
+			lowLatencyQueue ? 1 : RenderThread::MaxPendingFrames,
 			std::memory_order_release);
 	}
 
@@ -248,12 +281,12 @@ namespace lime {
 		bool doForce = forceRefresh || dwmForceRefresh;
 		if (ComputeNextDwmRenderDeadline (nowPerf, prevTarget, periodRenderPerfTicks, perfFreq, doForce, dwmDeadline, useDwmFlush)) {
 			dwmForceRefresh = false;
-			SetDwmSyncState (useDwmFlush);
+			SetDwmSyncState (useDwmFlush, periodRenderPerfTicks);
 			nextRenderPerfCounter = dwmDeadline;
 			return;
 		}
 		if (doForce) dwmForceRefresh = false;
-		SetDwmSyncState (false);
+		SetDwmSyncState (false, periodRenderPerfTicks);
 		#else
 		(void)forceRefresh;
 		#endif
@@ -273,12 +306,12 @@ namespace lime {
 			bool doForce = dwmForceRefresh;
 			if (ComputeNextDwmRenderDeadline (nowPerf, prevTarget, periodPerfTicks, perfFreq, doForce, dwmDeadline, useDwmFlush)) {
 				dwmForceRefresh = false;
-				SetDwmSyncState (useDwmFlush);
+				SetDwmSyncState (useDwmFlush, periodPerfTicks);
 				nextPerfCounter = dwmDeadline;
 				return;
 			}
 			if (doForce) dwmForceRefresh = false;
-			SetDwmSyncState (false);
+			SetDwmSyncState (false, periodPerfTicks);
 		}
 		#else
 		(void)splitRender;
