@@ -131,6 +131,12 @@ namespace lime {
 	bool PNG::Encode (ImageBuffer *imageBuffer, Bytes* bytes) {
 		if (!imageBuffer || !bytes) return false;
 		if (imageBuffer->bitsPerPixel != 32) return false;
+		if (imageBuffer->width <= 0 || imageBuffer->height <= 0) return false;
+		if (!imageBuffer->data || !imageBuffer->data->buffer || !imageBuffer->data->buffer->b) return false;
+
+		size_t len = (size_t)imageBuffer->Stride () * (size_t)imageBuffer->height;
+		int byteOffset = imageBuffer->data->byteOffset;
+		if (byteOffset < 0 || (size_t)byteOffset + len > (size_t)imageBuffer->data->buffer->length) return false;
 
 		spng_ctx *ctx = spng_ctx_new (SPNG_CTX_ENCODER);
 		if (!ctx) return false;
@@ -156,8 +162,7 @@ namespace lime {
 			return false;
 		}
 
-		size_t len = (size_t)imageBuffer->Stride () * (size_t)imageBuffer->height;
-		unsigned char* imageData = imageBuffer->data->buffer->b;
+		unsigned char* imageData = imageBuffer->data->buffer->b + byteOffset;
 		unsigned char* tempData = NULL;
 
 		if (imageBuffer->format != RGBA32 || imageBuffer->premultiplied) {
@@ -208,7 +213,7 @@ namespace lime {
 			imageData = tempData;
 		}
 
-		result = spng_encode_image (ctx, imageData, len, SPNG_FMT_RGBA8, SPNG_ENCODE_FINALIZE);
+		result = spng_encode_image (ctx, imageData, len, SPNG_FMT_PNG, SPNG_ENCODE_FINALIZE);
 		if (result != SPNG_OK) {
 			if (tempData) free (tempData);
 			spng_ctx_free (ctx);
@@ -220,6 +225,8 @@ namespace lime {
 		void *pngData = spng_get_png_buffer (ctx, &pngSize, &encodeError);
 
 		if (!pngData || encodeError != SPNG_OK) {
+			if (tempData) free (tempData);
+			if (pngData) free (pngData);
 			spng_ctx_free (ctx);
 			return false;
 		}
