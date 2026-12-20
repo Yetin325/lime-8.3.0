@@ -62,6 +62,10 @@ namespace lime {
 			virtual const char* SetTitle (const char* title);
 			virtual bool SetVisible (bool visible);
 			virtual void WarpMouse (int x, int y);
+
+			virtual void* GetHandle ();
+			virtual bool SetVSyncMode (int mode);
+			virtual bool SetAlwaysOnTop (bool alwaysOnTop);
 			SDL_Renderer* sdlRenderer;
 			SDL_Texture* sdlTexture;
 			SDL_Window* sdlWindow;
@@ -70,12 +74,21 @@ namespace lime {
 			static std::vector<SDLWindow*> windows;
 			static void PauseRendering();
 			static void ResumeRendering();
+			static void RetryContextRecovery();
+			static void StopRendering();
 			static void OnRenderDeviceReset();
 
 		private:
 
-			void SetGLContext (SDL_GLContext context);
+			bool InitializeOpenGL();
+			bool SetGLContext(SDL_GLContext context);
+			bool MakeGLContextCurrent();
+			bool ReleaseWorkerContext();
+			void SetContextRouting(bool directContextUsable, bool transferring);
+			void ResumeGLContext(SDL_GLContext restoredContext);
+			void TryRecoverGLContext();
 			SDL_GLContext context;
+			Uint64 nextContextRecoveryMS = 0;
 			int contextHeight;
 			int contextWidth;
 

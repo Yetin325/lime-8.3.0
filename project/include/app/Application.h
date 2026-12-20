@@ -23,6 +23,7 @@ namespace lime {
 			virtual void SetFrameRate (double frameRate) = 0;
 			virtual void SetRenderFrameRate (double frameRate) {};
 			virtual void SetLockRender (bool split) {};
+			virtual void SetStableUpdatePacing (bool enabled) {};
 			virtual bool Update () = 0;
 
 

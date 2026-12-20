@@ -224,6 +224,7 @@ class NativeApplication
 		}
 	}
 
+
 	private function handleGamepadEvent():Void
 	{
 		switch (gamepadEventInfo.type)
@@ -752,11 +753,18 @@ class NativeApplication
 	{
 		return new DropEventInfo(type, file);
 	}
+
+	public var windowID:Int=0;
+	public var x:Float=0;
+	public var y:Float=0;
 }
 
 #if (haxe_ver >= 4.0) private enum #else @:enum private #end abstract DropEventType(Int)
 {
 	var DROP_FILE = 0;
+	var DROP_TEXT = 1;
+	var DROP_BEGIN = 2;
+	var DROP_COMPLETE = 3;
 }
 
 @:keep /*private*/ class GamepadEventInfo
@@ -780,6 +788,8 @@ class NativeApplication
 	{
 		return new GamepadEventInfo(type, id, button, axis, axisValue);
 	}
+
+	public var timestamp:Float = 0;
 }
 
 #if (haxe_ver >= 4.0) private enum #else @:enum private #end abstract GamepadEventType(Int)
@@ -845,6 +855,8 @@ class NativeApplication
 	{
 		return new KeyEventInfo(type, windowID, keyCode, modifier);
 	}
+
+	public var timestamp:Float = 0;
 }
 
 #if (haxe_ver >= 4.0) private enum #else @:enum private #end abstract KeyEventType(Int)

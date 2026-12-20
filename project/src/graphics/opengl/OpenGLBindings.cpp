@@ -1,15 +1,23 @@
 #include <system/CFFI.h>
 #include <system/CFFIPointer.h>
-#include <system/Mutex.h>
 #include <utils/Bytes.h>
 #include "OpenGL.h"
 #include "OpenGLBindings.h"
 #include <graphics/RenderThread.h>
 #include <thread>
-#include <cstring>
 #include <map>
+#include <mutex>
+#include <memory>
+#include <utility>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
+#include <cstdio>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
 
 #ifdef NEED_EXTENSIONS
 #define DEFINE_EXTENSION
@@ -55,20 +63,20 @@ namespace lime {
 	std::map<void*, void*> glObjectPtrs;
 	std::map<void*, GLObjectType> glObjectTypes;
 
-	std::vector<GLuint> gc_gl_id;
+	std::vector<std::pair<GLObjectType, GLuint>> gc_gl_ids;
 	std::vector<void*> gc_gl_ptr;
-	std::vector<GLObjectType> gc_gl_type;
-	Mutex gc_gl_mutex;
+	std::mutex gc_gl_mutex;
+	std::atomic<bool> gc_gl_pending {false};
 
 	// Track main-thread pixel-unpack state so glTexImage2D / glTexSubImage2D can stage
-	// pixel bytes asynchronously onto RenderThread without RunCommandAndWait DwmFlush stalls.
+	// pixel bytes asynchronously onto RenderThread without RunCommandAndWait stalls.
 	static int s_pixelUnpackBuffer = 0;
 	static int s_unpackAlignment = 4;
 	static int s_unpackRowLength = 0;
 	static int s_unpackSkipRows = 0;
 	static int s_unpackSkipPixels = 0;
 
-	static Mutex s_texStageMutex;
+	static std::mutex s_texStageMutex;
 	static std::vector<std::vector<unsigned char>*> s_texStagePool;
 
 	static int lime_gl_bytes_per_pixel (int format, int type) {
@@ -120,12 +128,13 @@ namespace lime {
 
 	static std::vector<unsigned char>* lime_gl_acquire_stage_buf (size_t byteSize) {
 		std::vector<unsigned char>* best = nullptr;
-		s_texStageMutex.Lock ();
-		if (!s_texStagePool.empty ()) {
-			best = s_texStagePool.back ();
-			s_texStagePool.pop_back ();
+		{
+			std::lock_guard<std::mutex> lock (s_texStageMutex);
+			if (!s_texStagePool.empty ()) {
+				best = s_texStagePool.back ();
+				s_texStagePool.pop_back ();
+			}
 		}
-		s_texStageMutex.Unlock ();
 		if (!best) best = new std::vector<unsigned char> ();
 		if (best->size () < byteSize) best->resize (byteSize);
 		return best;
@@ -137,196 +146,1018 @@ namespace lime {
 		const size_t kMaxRetainedBytes = 16u * 1024u * 1024u;
 		bool kept = false;
 		if (buf->capacity () <= kMaxRetainedBytes) {
-			s_texStageMutex.Lock ();
+			std::lock_guard<std::mutex> lock (s_texStageMutex);
 			if (s_texStagePool.size () < 3) {
 				s_texStagePool.push_back (buf);
 				kept = true;
 			}
-			s_texStageMutex.Unlock ();
 		}
 		if (!kept) delete buf;
 	}
 
+	namespace {
+		enum class ContextRouting { Direct, Worker, Unavailable };
+
+		ContextRouting contextRouting = ContextRouting::Worker;
+		bool contextTransferring = false;
+		bool multiThreadedRequested = true;
+		constexpr int contextSwitchTimeoutMS = 2000;
+
+		void ApplyContextRouting (ContextRouting routing) {
+			contextRouting = routing;
+			OpenGLBindings::isMultiThreaded = routing != ContextRouting::Direct;
+			if (auto* thread = OpenGLBindings::renderThread) {
+				thread->SetSubmissionEnabled (routing == ContextRouting::Worker);
+			}
+		}
+
+		template<typename Storage, typename Execute>
+		class GLCommandWithStorage {
+		public:
+			GLCommandWithStorage (Storage&& storage, Execute&& execute)
+				: storage (std::move (storage)), execute (std::move (execute)) {}
+
+			void operator() () { execute (storage); }
+
+		private:
+			Storage storage;
+			Execute execute;
+		};
+
+		template<typename Storage, typename Execute>
+		bool QueueGLCommand (Storage&& storage, Execute&& execute) {
+			return OpenGLBindings::renderThread->PushCommand (
+				GLCommandWithStorage<Storage, Execute> (std::move (storage), std::move (execute)));
+		}
+
+		template<typename Array, typename Deleter, typename Execute>
+		bool QueueGLBuffer (std::unique_ptr<Array, Deleter>&& buffer, Execute execute) {
+			return QueueGLCommand (std::move (buffer), [execute] (const std::unique_ptr<Array, Deleter>& storage) {
+				execute (storage.get ());
+			});
+		}
+
+		using GLBytes = std::unique_ptr<void, decltype (&std::free)>;
+
+		GLBytes CopyGLBytes (double address, int length) {
+			GLBytes copy (nullptr, std::free);
+			if (address == 0 || length <= 0) return copy;
+
+			copy.reset (std::malloc (length));
+			if (copy) memcpy (copy.get (), reinterpret_cast<const void*> (static_cast<uintptr_t> (address)), length);
+			else SDL_LogError (SDL_LOG_CATEGORY_RENDER, "Could not allocate %d bytes for a GL command", length);
+			return copy;
+		}
+
+		constexpr int quadVertexFloats = 16;
+		constexpr int quadBytes = quadVertexFloats * sizeof(float);
+		static_assert(sizeof(float) == 4, "Quad vertices require 32-bit floats");
+
+		template<typename Element>
+		bool CopyQuadArray (const Element* source, int count, std::vector<Element>& target) {
+			if (count == 0) return true;
+			if (source == nullptr || count < 0) return false;
+			target.assign (source, source + count);
+			return true;
+		}
+
+		struct QuadPoint {
+			double x;
+			double y;
+		};
+
+		struct QuadTransform {
+			double horizontalX = 1.0;
+			double horizontalY = 0.0;
+			double verticalX = 0.0;
+			double verticalY = 1.0;
+
+			void SetBasis (const double* values) {
+				horizontalX = values[0];
+				horizontalY = values[1];
+				verticalX = values[2];
+				verticalY = values[3];
+			}
+
+			void WriteVertex (float* vertex, const QuadPoint& position, const QuadPoint& origin, const QuadPoint& texture) const {
+				vertex[0] = static_cast<float> (position.x * horizontalX + position.y * verticalX + origin.x);
+				vertex[1] = static_cast<float> (position.x * horizontalY + position.y * verticalY + origin.y);
+				vertex[2] = static_cast<float> (texture.x);
+				vertex[3] = static_cast<float> (texture.y);
+			}
+		};
+
+		class QuadBufferBatch {
+		public:
+			bool Snapshot (value source, int remainingQuads) {
+				if (!val_is_object (source)) return false;
+				static const int rectsField = val_id ("rects");
+				static const int indicesField = val_id ("indices");
+				static const int transformsField = val_id ("transforms");
+				static const int bitmapWidthField = val_id ("bitmapWidth");
+				static const int bitmapHeightField = val_id ("bitmapHeight");
+
+				const value rectangles = val_field (source, rectsField);
+				const value indices = val_field (source, indicesField);
+				const value transforms = val_field (source, transformsField);
+				const value width = val_field (source, bitmapWidthField);
+				const value height = val_field (source, bitmapHeightField);
+				const bool indexed = !val_is_null (indices);
+				const bool transformed = !val_is_null (transforms);
+				if (!val_is_array (rectangles) || (indexed && !val_is_array (indices))
+					|| (transformed && !val_is_array (transforms)) || !val_is_int (width) || !val_is_int (height)) return false;
+
+				bitmapWidth = val_int (width);
+				bitmapHeight = val_int (height);
+				const int rectangleCount = val_array_size (rectangles) / 4;
+				quadCount = indexed ? val_array_size (indices) : rectangleCount;
+				if (bitmapWidth <= 0 || bitmapHeight <= 0 || rectangleCount < 0
+					|| quadCount < 0 || quadCount > remainingQuads) return false;
+				if (quadCount == 0) return true;
+
+				const int transformFieldsPerQuad = transformed ? val_array_size (transforms) / quadCount : 0;
+				transformStride = transformFieldsPerQuad >= 6 ? 6 : transformFieldsPerQuad >= 4 ? 4 : transformFieldsPerQuad >= 2 ? 2 : 0;
+				return CopyQuadArray (val_array_double (rectangles), rectangleCount * 4, rectangleSnapshot)
+					&& (!indexed || CopyQuadArray (val_array_int (indices), quadCount, indexSnapshot))
+					&& (transformStride == 0 || CopyQuadArray (val_array_double (transforms), quadCount * transformStride, transformSnapshot));
+			}
+
+			int Count () const { return quadCount; }
+
+			void Expand (QuadTransform& matrix, float* destination) const {
+				for (int slot = 0; slot < quadCount; ++slot) {
+					const int index = indexSnapshot.empty () ? slot : indexSnapshot[slot];
+					if (index < 0 || static_cast<std::size_t> (index) >= rectangleSnapshot.size () / 4) {
+						std::fill_n (destination, quadVertexFloats, 0.0f);
+					} else {
+						ExpandQuad (&rectangleSnapshot[static_cast<std::size_t> (index) * 4], slot, matrix, destination);
+					}
+					destination += quadVertexFloats;
+				}
+			}
+
+		private:
+			void ExpandQuad (const double* rectangle, int slot, QuadTransform& matrix, float* destination) const {
+				const double width = rectangle[2];
+				const double height = rectangle[3];
+				if (width <= 0.0 || height <= 0.0) {
+					std::fill_n (destination, quadVertexFloats, 0.0f);
+					return;
+				}
+
+				const double x = rectangle[0];
+				const double y = rectangle[1];
+				double translatedX = x;
+				double translatedY = y;
+				if (transformStride > 0) {
+					const double* transform = &transformSnapshot[static_cast<std::size_t> (slot) * transformStride];
+					if (transformStride >= 4) matrix.SetBasis (transform);
+					if (transformStride == 2 || transformStride == 6) {
+						translatedX = transform[transformStride - 2];
+						translatedY = transform[transformStride - 1];
+					}
+				}
+
+				const double u0 = x / bitmapWidth;
+				const double v0 = y / bitmapHeight;
+				const double u1 = (x + width) / bitmapWidth;
+				const double v1 = (y + height) / bitmapHeight;
+				const QuadPoint origin {translatedX, translatedY};
+				matrix.WriteVertex (destination, {0.0, 0.0}, origin, {u0, v0});
+				matrix.WriteVertex (destination + 4, {width, 0.0}, origin, {u1, v0});
+				matrix.WriteVertex (destination + 8, {0.0, height}, origin, {u0, v1});
+				matrix.WriteVertex (destination + 12, {width, height}, origin, {u1, v1});
+			}
+
+			std::vector<double> rectangleSnapshot;
+			std::vector<int> indexSnapshot;
+			std::vector<double> transformSnapshot;
+			int quadCount = 0;
+			int transformStride = 0;
+			int bitmapWidth = 0;
+			int bitmapHeight = 0;
+		};
+
+		struct QuadBufferUpload {
+			std::vector<QuadBufferBatch> batches;
+			std::unique_ptr<float[]> vertices;
+			std::uint64_t frame = 0;
+			const char* phase = "render";
+			int quadCount = 0;
+			GLenum usage = GL_STATIC_DRAW;
+
+			void operator() () {
+				const auto started = frame ? FrameTimeline::Now () : 0;
+				QuadTransform matrix;
+				float* destination = vertices.get ();
+				for (const auto& batch : batches) {
+					batch.Expand (matrix, destination);
+					destination += batch.Count () * quadVertexFloats;
+				}
+
+				const int byteLength = quadCount * quadBytes;
+				glBufferData (GL_ARRAY_BUFFER, byteLength, vertices.get (), usage);
+				if (started) FrameTimeline::Write ({"quad_buffer_upload", frame, started, FrameTimeline::Now (),
+					static_cast<std::uint64_t> (quadCount), static_cast<std::uint64_t> (byteLength), "worker", 0, phase});
+			}
+		};
+
+		bool QuadBufferUploadEnabled () {
+			const char* configured = std::getenv ("NOVAFLARE_QUAD_UPLOAD");
+			return !configured || std::strcmp (configured, "0") != 0;
+		}
+
+		class MeshUploadTarget {
+		public:
+			static bool Accepts (int count, int floatsPerItem) {
+				return count > 0 && count <= (std::numeric_limits<int>::max) () / (floatsPerItem * static_cast<int> (sizeof (float)));
+			}
+
+			bool Prepare (int count, int floatsPerItem, GLenum bufferUsage) {
+				if (!Accepts (count, floatsPerItem)) return false;
+				const int floatCount = count * floatsPerItem;
+				vertices.reset (new (std::nothrow) float[floatCount]);
+				if (!vertices) return false;
+				items = count;
+				byteLength = floatCount * sizeof (float);
+				usage = bufferUsage;
+				frame = FrameTimeline::CurrentWork ();
+				phase = FrameTimeline::IsUpdate () ? "update" : "render";
+				return true;
+			}
+
+			float* Data () const { return vertices.get (); }
+			std::uint64_t Begin () const { return frame ? FrameTimeline::Now () : 0; }
+
+			void Upload (const char* event, std::uint64_t started) const {
+				glBufferData (GL_ARRAY_BUFFER, byteLength, Data (), usage);
+				if (started) FrameTimeline::Write ({event, frame, started, FrameTimeline::Now (),
+					static_cast<std::uint64_t> (items), static_cast<std::uint64_t> (byteLength), "worker", 0, phase});
+			}
+
+		private:
+			std::unique_ptr<float[]> vertices;
+			GLenum usage = GL_STATIC_DRAW;
+			int items = 0;
+			int byteLength = 0;
+			std::uint64_t frame = 0;
+			const char* phase = "render";
+		};
+
+		class TriangleBufferBatch {
+		public:
+			bool Snapshot (value source, int remaining, int vertexSize) {
+				if (!val_is_object (source)) return false;
+				static const int verticesField = val_id ("vertices");
+				static const int indicesField = val_id ("indices");
+				static const int uvtDataField = val_id ("uvtData");
+				const value coordinates = val_field (source, verticesField);
+				const value elementIndices = val_field (source, indicesField);
+				const value uvt = val_field (source, uvtDataField);
+				if (!val_is_array (coordinates)) return false;
+				const int coordinateCount = val_array_size (coordinates);
+				if (coordinateCount == 0 || coordinateCount % 2 != 0) return false;
+				const int sourceCount = coordinateCount / 2;
+				if (!SnapshotIndices (elementIndices, sourceCount, remaining) || !SnapshotTexture (source, uvt, sourceCount, vertexSize)) return false;
+				return CopyQuadArray (val_array_double (coordinates), coordinateCount, positions);
+			}
+
+			int Count () const { return vertexCount; }
+
+			void Expand (float* destination, int vertexSize) const {
+				const QuadPoint extent = ImplicitTextureExtent ();
+				for (int slot = 0; slot < vertexCount; ++slot) {
+					const int index = indices.empty () ? slot : indices[slot];
+					const double* position = positions.data () + 2 * index;
+					const QuadPoint uv = TextureCoordinates (index, position, extent);
+					if (vertexSize == 6) {
+						const double perspective = textureValues[3 * index + 2];
+						destination[0] = static_cast<float> (position[0] / perspective);
+						destination[1] = static_cast<float> (position[1] / perspective);
+						destination[2] = 0;
+						destination[3] = static_cast<float> (1.0 / perspective);
+					} else {
+						destination[0] = static_cast<float> (position[0]);
+						destination[1] = static_cast<float> (position[1]);
+					}
+					destination[vertexSize - 2] = static_cast<float> (uv.x);
+					destination[vertexSize - 1] = static_cast<float> (uv.y);
+					destination += vertexSize;
+				}
+			}
+
+		private:
+			bool SnapshotIndices (value source, int sourceCount, int remaining) {
+				const bool indexed = !val_is_null (source);
+				if (indexed && !val_is_array (source)) return false;
+				vertexCount = indexed ? val_array_size (source) : sourceCount;
+				if (vertexCount <= 0 || vertexCount > remaining) return false;
+				if (!indexed) return true;
+				if (!CopyQuadArray (val_array_int (source), vertexCount, indices)) return false;
+				return std::all_of (indices.begin (), indices.end (), [sourceCount] (int index) {
+					return index >= 0 && index < sourceCount;
+				});
+			}
+
+			bool SnapshotTexture (value source, value uvt, int sourceCount, int vertexSize) {
+				if (!val_is_null (uvt)) {
+					if (!val_is_array (uvt)) return false;
+					const int suppliedStride = val_array_size (uvt) / sourceCount;
+					textureStride = vertexSize == 6 ? 3 : 2;
+					if (suppliedStride < textureStride || (vertexSize == 4 && suppliedStride >= 3)) return false;
+					return CopyQuadArray (val_array_double (uvt), sourceCount * textureStride, textureValues);
+				}
+				if (vertexSize != 4) return false;
+				static const int bitmapWidthField = val_id ("bitmapWidth");
+				static const int bitmapHeightField = val_id ("bitmapHeight");
+				const value width = val_field (source, bitmapWidthField);
+				const value height = val_field (source, bitmapHeightField);
+				if (!val_is_int (width) || !val_is_int (height)) return false;
+				bitmapWidth = val_int (width);
+				bitmapHeight = val_int (height);
+				return (bitmapWidth == 0 && bitmapHeight == 0) || (bitmapWidth > 0 && bitmapHeight > 0);
+			}
+
+			QuadPoint ImplicitTextureExtent () const {
+				if (!bitmapWidth) return {0.0, 0.0};
+				QuadPoint minimum {positions[0], positions[1]};
+				QuadPoint maximum = minimum;
+				for (std::size_t offset = 2; offset < positions.size (); offset += 2) {
+					const double x = positions[offset];
+					const double y = positions[offset + 1];
+					if (x < minimum.x) minimum.x = x;
+					else if (x > maximum.x) maximum.x = x;
+					if (y < minimum.y) minimum.y = y;
+					else if (y > maximum.y) maximum.y = y;
+				}
+				return {maximum.x - minimum.x, maximum.y - minimum.y};
+			}
+
+			QuadPoint TextureCoordinates (int index, const double* position, const QuadPoint& extent) const {
+				if (textureStride > 0) {
+					const double* uv = textureValues.data () + index * textureStride;
+					return {uv[0], uv[1]};
+				}
+				if (!bitmapWidth) return {0.0, 0.0};
+				// Keep OpenFL's implicit-UV arithmetic, including degenerate geometry.
+				return {extent.x * (position[0] / extent.x) / bitmapWidth, extent.y * (position[1] / extent.y) / bitmapHeight};
+			}
+
+			std::vector<double> positions;
+			std::vector<int> indices;
+			std::vector<double> textureValues;
+			int vertexCount = 0;
+			int textureStride = 0;
+			int bitmapWidth = 0;
+			int bitmapHeight = 0;
+		};
+
+		class TriangleBufferUpload {
+		public:
+			bool Snapshot (value source, int vertexCount, int size, GLenum usage) {
+				if ((size != 4 && size != 6) || !MeshUploadTarget::Accepts (vertexCount, size) || !val_is_array (source)) return false;
+				vertexSize = size;
+				const int batchCount = val_array_size (source);
+				int captured = 0;
+				for (int index = 0; index < batchCount; ++index) {
+					TriangleBufferBatch batch;
+					if (!batch.Snapshot (val_array_i (source, index), vertexCount - captured, vertexSize)) return false;
+					captured += batch.Count ();
+					batches.emplace_back (std::move (batch));
+				}
+				return captured == vertexCount && target.Prepare (vertexCount, vertexSize, usage);
+			}
+
+			void operator() () {
+				const auto started = target.Begin ();
+				float* destination = target.Data ();
+				for (const auto& batch : batches) {
+					batch.Expand (destination, vertexSize);
+					destination += batch.Count () * vertexSize;
+				}
+				target.Upload ("triangle_buffer_upload", started);
+			}
+
+		private:
+			std::vector<TriangleBufferBatch> batches;
+			MeshUploadTarget target;
+			int vertexSize = 0;
+		};
+
+		class TileBufferUpload {
+		public:
+			bool Snapshot (value source, int flags, GLenum usage) {
+				if (flags < 0 || flags > 3 || !val_is_array (source)) return false;
+				const int attributeCount = ((flags & 1) ? 1 : 0) + ((flags & 2) ? 8 : 0);
+				vertexSize = 4 + attributeCount;
+				recordSize = 12 + attributeCount;
+				const int inputSize = val_array_size (source);
+				if (inputSize <= 0 || inputSize % recordSize != 0) return false;
+				const int tileCount = inputSize / recordSize;
+				return MeshUploadTarget::Accepts (tileCount, 4 * vertexSize)
+					&& CopyQuadArray (val_array_double (source), inputSize, records)
+					&& target.Prepare (tileCount, 4 * vertexSize, usage);
+			}
+
+			void operator() () {
+				const auto started = target.Begin ();
+				float* destination = target.Data ();
+				for (std::size_t offset = 0; offset < records.size (); offset += recordSize) {
+					ExpandTile (records.data () + offset, destination);
+					destination += 4 * vertexSize;
+				}
+				target.Upload ("tile_buffer_upload", started);
+			}
+
+		private:
+			void ExpandTile (const double* record, float* output) const {
+				QuadTransform matrix;
+				matrix.SetBasis (record);
+				const QuadPoint origin {record[4], record[5]};
+				matrix.WriteVertex (output, {0.0, 0.0}, origin, {record[8], record[9]});
+				matrix.WriteVertex (output + vertexSize, {record[6], 0.0}, origin, {record[10], record[9]});
+				matrix.WriteVertex (output + 2 * vertexSize, {0.0, record[7]}, origin, {record[8], record[11]});
+				matrix.WriteVertex (output + 3 * vertexSize, {record[6], record[7]}, origin, {record[10], record[11]});
+				for (int attribute = 4; attribute < vertexSize; ++attribute) {
+					const auto value = static_cast<float> (record[12 + attribute - 4]);
+					for (int vertex = 0; vertex < 4; ++vertex) output[vertex * vertexSize + attribute] = value;
+				}
+			}
+
+			std::vector<double> records;
+			MeshUploadTarget target;
+			int vertexSize = 0;
+			int recordSize = 0;
+		};
+
+		bool MeshUploadEnabled () {
+			const char* configured = std::getenv ("NOVAFLARE_MESH_UPLOAD");
+			return !configured || std::strcmp (configured, "0") != 0;
+		}
+
+		template<typename Upload, typename Capture>
+		bool TryQueueMeshUpload (const Capture& capture) {
+			static const bool enabled = MeshUploadEnabled ();
+			if (!enabled || !OpenGLBindings::renderThread || !OpenGLBindings::isMultiThreaded || !OpenGLBindings::CanRender ()) return false;
+			try {
+				Upload upload;
+				return capture (upload) && OpenGLBindings::renderThread->PushCommand (std::move (upload));
+			} catch (const std::bad_alloc&) {
+				return false;
+			} catch (const std::length_error&) {
+				return false;
+			}
+		}
+
+		constexpr int shaderFloatBytes = sizeof (GLfloat);
+
+		bool ValidShaderFloatCount (int count) {
+			return count > 0 && count <= (std::numeric_limits<int>::max) () / shaderFloatBytes;
+		}
+
+		bool ShaderInputsWorkerReady () {
+			static const bool enabled = [] () {
+				const char* configured = std::getenv ("NOVAFLARE_SHADER_INPUTS");
+				return !configured || std::strcmp (configured, "0") != 0;
+			} ();
+			return enabled && contextRouting == ContextRouting::Worker && OpenGLBindings::renderThread
+				&& OpenGLBindings::renderThread->IsRunning ();
+		}
+
+		struct ShaderInputTrace {
+			std::uint64_t frame = FrameTimeline::CurrentWork ();
+			const char* phase = FrameTimeline::IsUpdate () ? "update" : "render";
+
+			std::uint64_t Begin () const { return frame ? FrameTimeline::Now () : 0; }
+
+			void End (const char* event, std::uint64_t started, int packed, int bytes) const {
+				if (started) FrameTimeline::Write ({event, frame, started, FrameTimeline::Now (),
+					static_cast<std::uint64_t> (packed), static_cast<std::uint64_t> (bytes), "worker", 0, phase});
+			}
+		};
+
+		bool CopyShaderFloats (value source, int count, std::vector<double>& values) {
+			const auto* data = val_array_double (source);
+			if (!data) return false;
+			values.assign (data, data + count);
+			return true;
+		}
+
+		void PackShaderFloats (const std::vector<double>& source, GLfloat* output) {
+			std::transform (source.begin (), source.end (), output, [] (double number) { return static_cast<GLfloat> (number); });
+		}
+
+		class UniformMatrixUpload {
+		public:
+			bool Snapshot (int uniformLocation, int matrixDimension, value source) {
+				if (uniformLocation < 0 || matrixDimension < 2 || matrixDimension > 4 || !val_is_array (source)) return false;
+				const int matrixSize = matrixDimension * matrixDimension;
+				if (val_array_size (source) < matrixSize) return false;
+				const auto* data = val_array_double (source);
+				if (!data) return false;
+				std::memcpy (values, data, matrixSize * sizeof (double));
+				location = uniformLocation;
+				dimension = matrixDimension;
+				return true;
+			}
+
+			void operator() () {
+				const auto started = trace.Begin ();
+				const int size = dimension * dimension;
+				GLfloat converted[16];
+				std::transform (values, values + size, converted, [] (double number) { return static_cast<GLfloat> (number); });
+				switch (dimension) {
+					case 2: glUniformMatrix2fv (location, 1, GL_FALSE, converted); break;
+					case 3: glUniformMatrix3fv (location, 1, GL_FALSE, converted); break;
+					case 4: glUniformMatrix4fv (location, 1, GL_FALSE, converted); break;
+				}
+				trace.End ("uniform_matrix_pack", started, size, size * shaderFloatBytes);
+			}
+
+		private:
+			ShaderInputTrace trace;
+			double values[16] = {};
+			int location = -1;
+			int dimension = 0;
+		};
+
+		struct ProjectionAffine {
+			double m00, m10, m01, m11, translateX, translateY;
+
+			ProjectionAffine Concat (const ProjectionAffine& world) const {
+				return {
+					m00 * world.m00 + m10 * world.m01,
+					m00 * world.m10 + m10 * world.m11,
+					m01 * world.m00 + m11 * world.m01,
+					m01 * world.m10 + m11 * world.m11,
+					translateX * world.m00 + translateY * world.m01 + world.translateX,
+					translateX * world.m10 + translateY * world.m11 + world.translateY
+				};
+			}
+
+			bool AllowsAutoSnapping () const {
+				return m10 == 0 && m01 == 0 && m00 > 0.999 && m00 < 1.001 && m11 > 0.999 && m11 < 1.001;
+			}
+		};
+
+		double RoundProjectionOffset (double value) {
+			// hxcpp Math.round uses floor(value + 0.5) followed by a Haxe Int conversion.
+			const auto bits = static_cast<std::uint32_t> (static_cast<std::int64_t> (std::floor (value + 0.5)));
+			return bits < 0x80000000u ? static_cast<double> (bits) : static_cast<double> (bits) - 4294967296.0;
+		}
+
+		class ProjectionMatrixUpload {
+		public:
+			bool Snapshot (int uniformLocation, value source, int projectionFlags) {
+				if (uniformLocation < 0 || (projectionFlags & ~(snapMask | flipFlag)) != 0 || (projectionFlags & snapMask) == snapMask
+					|| !val_is_array (source) || val_array_size (source) != valueCount) return false;
+				const auto* data = val_array_double (source);
+				if (!data) return false;
+				std::memcpy (values, data, sizeof (values));
+				// Keep snapping within the range that hxcpp can convert through a signed 64-bit integer.
+				if ((projectionFlags & snapMask) != 0 && !std::all_of (values, values + affineValueCount, [] (double number) {
+					return number >= -1000000000.0 && number <= 1000000000.0;
+				})) return false;
+				location = uniformLocation;
+				flags = projectionFlags;
+				return true;
+			}
+
+			void operator() () const {
+				const auto started = trace.Begin ();
+				const ProjectionAffine object = {values[0], values[1], values[2], values[3], values[4], values[5]};
+				const ProjectionAffine world = {values[6], values[7], values[8], values[9], values[10], values[11]};
+				auto transform = object.Concat (world);
+				const int pixelSnapping = flags & snapMask;
+				if (pixelSnapping == snapAlways || (pixelSnapping == snapAuto && transform.AllowsAutoSnapping ())) {
+					transform.translateX = RoundProjectionOffset (transform.translateX);
+					transform.translateY = RoundProjectionOffset (transform.translateY);
+				}
+				const bool flipped = (flags & flipFlag) != 0;
+				const double projectionX = values[12];
+				const double projectionY = flipped ? -values[13] : values[13];
+				const GLfloat matrix[] = {
+					static_cast<GLfloat> (transform.m00 * projectionX), static_cast<GLfloat> (transform.m10 * projectionY), 0, 0,
+					static_cast<GLfloat> (transform.m01 * projectionX), static_cast<GLfloat> (transform.m11 * projectionY), 0, 0,
+					0, 0, -0.001f, 0,
+					static_cast<GLfloat> (transform.translateX * projectionX - 1),
+					static_cast<GLfloat> (transform.translateY * projectionY + (flipped ? 1 : -1)), 0, 1
+				};
+				glUniformMatrix4fv (location, 1, GL_FALSE, matrix);
+				trace.End ("projection_matrix_build", started, 16, sizeof (matrix));
+			}
+
+		private:
+			static constexpr int valueCount = 14;
+			static constexpr int affineValueCount = 12;
+			static constexpr int snapMask = 3;
+			static constexpr int snapAuto = 1;
+			static constexpr int snapAlways = 2;
+			static constexpr int flipFlag = 4;
+			ShaderInputTrace trace;
+			double values[valueCount] = {};
+			int location = -1;
+			int flags = 0;
+		};
+
+		char* ShaderParamBytes (value bytes, int offset, int floatCount) {
+			if (offset < 0 || !ValidShaderFloatCount (floatCount) || !val_is_object (bytes)) return nullptr;
+			static const int lengthField = val_id ("length");
+			static const int bytesField = val_id ("b");
+			const value declaredLength = val_field (bytes, lengthField);
+			if (!val_is_int (declaredLength)) return nullptr;
+			const auto backing = val_to_buffer (val_field (bytes, bytesField));
+			if (!backing) return nullptr;
+			const int length = (std::min) (val_int (declaredLength), buffer_size (backing));
+			if (offset > length || floatCount * shaderFloatBytes > length - offset) return nullptr;
+			char* data = buffer_data (backing);
+			return data ? data + offset : nullptr;
+		}
+
+		class ShaderParamSegment {
+		public:
+			bool Snapshot (value source, int previousEnd, int limit) {
+				if (!val_is_object (source) || !ReadRepetition (source)) return false;
+				static const int offsetField = val_id ("offset");
+				static const int valuesField = val_id ("values");
+				const value start = val_field (source, offsetField);
+				const value data = val_field (source, valuesField);
+				if (!val_is_int (start) || !val_is_array (data)) return false;
+				offset = val_int (start);
+				const int count = val_array_size (data);
+				return offset >= previousEnd && offset <= limit && count > 0 && count % components == 0
+					&& count <= (limit - offset) / repeat && CopyShaderFloats (data, count, values);
+			}
+
+			int Offset () const { return offset; }
+			int CompactCount () const { return static_cast<int> (values.size ()); }
+			int Count () const { return CompactCount () * repeat; }
+			int End () const { return offset + Count (); }
+			bool IsRepeated () const { return repeat > 1; }
+
+			void WriteValues (GLfloat* destination) const {
+				PackShaderFloats (values, destination + offset);
+			}
+
+			void WriteRepeated (GLfloat* destination) const {
+				RepeatToBytes (reinterpret_cast<char*> (destination + offset));
+			}
+
+			void WriteToBytes (char* destination) const {
+				char* position = destination + offset * shaderFloatBytes;
+				if (IsRepeated ()) {
+					RepeatToBytes (position);
+					return;
+				}
+				for (double value : values) {
+					const auto converted = static_cast<GLfloat> (value);
+					std::memcpy (position, &converted, sizeof (converted));
+					position += shaderFloatBytes;
+				}
+			}
+
+		private:
+			bool ReadRepetition (value source) {
+				static const int repeatField = val_id ("repeat");
+				static const int componentsField = val_id ("components");
+				const value repeatValue = val_field (source, repeatField);
+				const value componentsValue = val_field (source, componentsField);
+				if (val_is_int (repeatValue)) repeat = val_int (repeatValue);
+				else if (!val_is_null (repeatValue)) return false;
+				if (val_is_int (componentsValue)) components = val_int (componentsValue);
+				else if (!val_is_null (componentsValue)) return false;
+				return repeat > 0 && (components == 1 || components == 4);
+			}
+
+			void RepeatToBytes (char* destination) const {
+				const int tupleBytes = components * shaderFloatBytes;
+				const int compactCount = CompactCount ();
+				for (int start = 0; start < compactCount; start += components) {
+					GLfloat tuple[4];
+					for (int component = 0; component < components; ++component) {
+						tuple[component] = static_cast<GLfloat> (values[start + component]);
+					}
+					for (int vertex = 0; vertex < repeat; ++vertex) {
+						std::memcpy (destination, tuple, tupleBytes);
+						destination += tupleBytes;
+					}
+				}
+			}
+
+			int offset = 0;
+			int repeat = 1;
+			int components = 1;
+			std::vector<double> values;
+		};
+
+		class ShaderParamsSnapshot {
+		public:
+			bool Capture (value source, value bytes, int byteOffset, int floatCount) {
+				if (!ValidShaderFloatCount (floatCount) || !val_is_array (source)) return false;
+				const int segmentCount = val_array_size (source);
+				if (segmentCount <= 0 || segmentCount > floatCount) return false;
+				segments.reserve (segmentCount);
+				int previousEnd = 0;
+				for (int index = 0; index < segmentCount; ++index) {
+					ShaderParamSegment segment;
+					if (!segment.Snapshot (val_array_i (source, index), previousEnd, floatCount)) return false;
+					previousEnd = segment.End ();
+					packedCount += segment.Count ();
+					if (segment.IsRepeated ()) {
+						repeatedCompactCount += segment.CompactCount ();
+						repeatedExpandedCount += segment.Count ();
+					}
+					segments.emplace_back (std::move (segment));
+				}
+				output.reset (new (std::nothrow) GLfloat[floatCount]);
+				if (!output) return false;
+				length = floatCount;
+				const char* data = ShaderParamBytes (bytes, byteOffset, floatCount);
+				if (!data) return false;
+				CopyReadyRanges (data);
+				return true;
+			}
+
+			void Upload (GLenum usage, const ShaderInputTrace& trace) {
+				const auto started = trace.Begin ();
+				bool packedNow = false;
+				// A window change can leave commands pending on a different render worker.
+				std::call_once (packOnce, [this, &packedNow, &trace] () {
+					PackOutput (trace);
+					packedNow = true;
+				});
+				const int bytes = length * shaderFloatBytes;
+				glBufferData (GL_ARRAY_BUFFER, bytes, output.get (), usage);
+				trace.End (packedNow ? "shader_attribute_pack" : "shader_attribute_upload",
+					started, packedNow ? packedCount : length, bytes);
+			}
+
+			bool Materialize (value bytes, int byteOffset, int floatCount) const {
+				if (floatCount != length) return false;
+				char* destination = ShaderParamBytes (bytes, byteOffset, floatCount);
+				if (!destination) return false;
+				for (const auto& segment : segments) segment.WriteToBytes (destination);
+				return true;
+			}
+
+		private:
+			void PackOutput (const ShaderInputTrace& trace) {
+				for (const auto& segment : segments) {
+					if (!segment.IsRepeated ()) segment.WriteValues (output.get ());
+				}
+				if (!repeatedExpandedCount) return;
+				const auto started = trace.Begin ();
+				for (const auto& segment : segments) {
+					if (segment.IsRepeated ()) segment.WriteRepeated (output.get ());
+				}
+				trace.End ("shader_quad_attribute_expand", started, repeatedCompactCount, repeatedExpandedCount);
+			}
+
+			void CopyReadyRanges (const char* data) {
+				int previousEnd = 0;
+				for (const auto& segment : segments) {
+					CopyReadyRange (data, previousEnd, segment.Offset ());
+					previousEnd = segment.End ();
+				}
+				CopyReadyRange (data, previousEnd, length);
+			}
+
+			void CopyReadyRange (const char* data, int start, int end) {
+				if (end > start) std::memcpy (output.get () + start, data + start * shaderFloatBytes, (end - start) * shaderFloatBytes);
+			}
+
+			std::vector<ShaderParamSegment> segments;
+			std::unique_ptr<GLfloat[]> output;
+			std::once_flag packOnce;
+			int length = 0;
+			int packedCount = 0;
+			int repeatedCompactCount = 0;
+			int repeatedExpandedCount = 0;
+		};
+
+		std::shared_ptr<ShaderParamsSnapshot> CaptureShaderParams (value segments, value bytes, int byteOffset, int floatCount) {
+			try {
+				auto snapshot = std::make_shared<ShaderParamsSnapshot> ();
+				if (!snapshot->Capture (segments, bytes, byteOffset, floatCount)) return {};
+				return snapshot;
+			} catch (const std::bad_alloc&) {
+				return {};
+			} catch (const std::length_error&) {
+				return {};
+			}
+		}
+
+		struct ShaderParamsTicket {
+			explicit ShaderParamsTicket (std::shared_ptr<ShaderParamsSnapshot> snapshot) : snapshot (std::move (snapshot)) {}
+			std::shared_ptr<ShaderParamsSnapshot> snapshot;
+		};
+
+		vkind ShaderParamsTicketKind () {
+			static vkind kind = alloc_kind ();
+			return kind;
+		}
+
+		ShaderParamsTicket* ShaderParamsTicketFromValue (value ticket) {
+			if (!val_is_abstract (ticket)) return nullptr;
+			return static_cast<ShaderParamsTicket*> (val_to_kind (ticket, ShaderParamsTicketKind ()));
+		}
+
+		void FinalizeShaderParamsTicket (value ticket) {
+			delete ShaderParamsTicketFromValue (ticket);
+		}
+
+		bool RemoveGLObjectID (void* object, GLObjectType type, GLuint id) {
+			glObjectIDs.erase (object);
+			auto& objects = glObjects[type];
+			auto entry = objects.find (id);
+			if (entry == objects.end () || entry->second != object) return false;
+			objects.erase (entry);
+			return true;
+		}
+
+		void* DeregisterGLObject (void* object) {
+			std::lock_guard<std::mutex> lock (gc_gl_mutex);
+			auto type = glObjectTypes.find (object);
+			auto id = glObjectIDs.find (object);
+			if (type != glObjectTypes.end () && id != glObjectIDs.end ()) {
+				RemoveGLObjectID (object, type->second, id->second);
+			}
+			glObjectTypes.erase (object);
+
+			auto pointer = glObjectPtrs.find (object);
+			if (pointer == glObjectPtrs.end ()) return nullptr;
+			void* handle = pointer->second;
+			glObjectPtrs.erase (pointer);
+			return handle;
+		}
+
+		void* FindGLObject (GLObjectType type, GLuint id) {
+			std::lock_guard<std::mutex> lock (gc_gl_mutex);
+			auto& objects = glObjects[type];
+			auto entry = objects.find (id);
+			return entry == objects.end () ? nullptr : entry->second;
+		}
+
+		void RegisterGLObject (void* object, GLObjectType type, GLuint id, void* handle) {
+			std::lock_guard<std::mutex> lock (gc_gl_mutex);
+			glObjects[type][id] = object;
+			glObjectIDs[object] = id;
+			glObjectPtrs[object] = handle;
+			glObjectTypes[object] = type;
+		}
+	}
 
 	void OpenGLBindings::BindRenderThread (RenderThread* thread) {
-        // Force recompile
 		renderThread = thread;
+	}
 
+	void OpenGLBindings::UnbindRenderThread (RenderThread* thread) {
+		if (!thread || renderThread != thread) return;
+		ApplyContextRouting (ContextRouting::Unavailable);
+		contextTransferring = false;
+		renderThread = nullptr;
+	}
+
+	bool OpenGLBindings::WantsMultiThreaded () {
+		return multiThreadedRequested;
+	}
+
+	bool OpenGLBindings::CanRender () {
+		return !renderThread || contextRouting != ContextRouting::Unavailable;
+	}
+
+	void OpenGLBindings::SetContextRouting (bool directContextUsable, bool transferring) {
+		contextTransferring = transferring;
+		if (directContextUsable) ApplyContextRouting (ContextRouting::Direct);
+		else ApplyContextRouting (transferring ? ContextRouting::Unavailable : ContextRouting::Worker);
 	}
 
 	void OpenGLBindings::SetMultiThreaded (bool enabled) {
+		multiThreadedRequested = enabled;
+		if (contextTransferring) return;
 
-		if (isMultiThreaded == enabled) return;
+		const auto requested = enabled ? ContextRouting::Worker : ContextRouting::Direct;
+		if (!renderThread) {
+			ApplyContextRouting (requested);
+			return;
+		}
+		if (!renderThread->IsRunning () || contextRouting == requested) return;
 
-		if (renderThread) {
-
-			if (!enabled) {
-
-				renderThread->Pause();
-				
-				if (renderThread->WaitForContext(false, 2000) && !renderThread->contextHeld.load(std::memory_order_acquire)) {
-					renderThread->MakeCurrent();
-					isMultiThreaded = false;
-				} else {
-					renderThread->Resume();
-				}
-
-			} else {
-
-				SDL_Window* window = SDL_GL_GetCurrentWindow();
-
-				if (window) {
-					SDL_GL_MakeCurrent(window, NULL);
-				}
-
-				isMultiThreaded = true;
-				renderThread->Resume();
-
+		if (!enabled) {
+			if (!renderThread->PauseAndReleaseContext (contextSwitchTimeoutMS)) {
+				SDL_LogError (SDL_LOG_CATEGORY_RENDER, "Timed out waiting for the GL render thread to release its context");
+				return;
 			}
-
-		} else {
-			
-			isMultiThreaded = enabled;
-
+			if (renderThread->MakeCurrent ()) {
+				ApplyContextRouting (ContextRouting::Direct);
+				return;
+			}
+			const bool workerRecovered = renderThread->ResumeAndAcquireContext (contextSwitchTimeoutMS);
+			ApplyContextRouting (workerRecovered ? ContextRouting::Worker : ContextRouting::Unavailable);
+			SDL_LogError (SDL_LOG_CATEGORY_RENDER, "Could not move the GL context to the application thread");
+			return;
 		}
 
+		auto* window = SDL_GL_GetCurrentWindow ();
+		if (window && SDL_GL_MakeCurrent (window, nullptr) < 0) {
+			SDL_LogError (SDL_LOG_CATEGORY_RENDER, "Could not release the application GL context: %s", SDL_GetError ());
+			return;
+		}
+		if (renderThread->ResumeAndAcquireContext (contextSwitchTimeoutMS)) {
+			ApplyContextRouting (ContextRouting::Worker);
+			return;
+		}
+		const bool directRecovered = renderThread->MakeCurrent ();
+		ApplyContextRouting (directRecovered ? ContextRouting::Direct : ContextRouting::Unavailable);
+		SDL_LogError (SDL_LOG_CATEGORY_RENDER, "Could not move the GL context to the render thread");
 	}
 
 
 	void gc_gl_object (value object) {
+		std::lock_guard<std::mutex> lock (gc_gl_mutex);
+		auto type = glObjectTypes.find (object);
+		if (type == glObjectTypes.end ()) return;
 
-		gc_gl_mutex.Lock ();
-
-		if (glObjectTypes.find (object) != glObjectTypes.end ()) {
-
-			GLObjectType type = glObjectTypes[object];
-
-			if (type != TYPE_SYNC) {
-
-				GLuint id = glObjectIDs[object];
-
-				gc_gl_id.push_back (id);
-				gc_gl_type.push_back (type);
-
-				glObjects[type].erase (id);
-				glObjectIDs.erase (object);
-				glObjectTypes.erase (object);
-
-			} else {
-
-				void* ptr = glObjectPtrs[object];
-
-				gc_gl_ptr.push_back (ptr);
-
-				glObjectPtrs.erase (object);
-				glObjectTypes.erase (object);
-
+		if (type->second == TYPE_SYNC) {
+			auto pointer = glObjectPtrs.find (object);
+			if (pointer != glObjectPtrs.end ()) {
+				gc_gl_ptr.push_back (pointer->second);
+				gc_gl_pending.store (true, std::memory_order_release);
 			}
-
+		} else {
+			auto id = glObjectIDs.find (object);
+			if (id != glObjectIDs.end ()) {
+				const GLuint resourceID = id->second;
+				if (RemoveGLObjectID (object, type->second, resourceID)) {
+					gc_gl_ids.emplace_back (type->second, resourceID);
+					gc_gl_pending.store (true, std::memory_order_release);
+				}
+			}
 		}
-
-		gc_gl_mutex.Unlock ();
-
+		glObjectPtrs.erase (object);
+		glObjectTypes.erase (type);
 	}
 
 
+	static void DeleteGLObject (GLObjectType type, GLuint id) {
+		switch (type) {
+			case TYPE_BUFFER:
+				if (glIsBuffer (id)) glDeleteBuffers (1, &id);
+				break;
+			case TYPE_FRAMEBUFFER:
+				if (glIsFramebuffer (id)) glDeleteFramebuffers (1, &id);
+				break;
+			case TYPE_PROGRAM:
+				if (glIsProgram (id)) glDeleteProgram (id);
+				break;
+			#ifdef LIME_GLES3_API
+			case TYPE_QUERY:
+				if (glIsQuery (id)) glDeleteQueries (1, &id);
+				break;
+			#endif
+			case TYPE_RENDERBUFFER:
+				if (glIsRenderbuffer (id)) glDeleteRenderbuffers (1, &id);
+				break;
+			#ifdef LIME_GLES3_API
+			case TYPE_SAMPLER:
+				if (glIsSampler (id)) glDeleteSamplers (1, &id);
+				break;
+			#endif
+			case TYPE_SHADER:
+				if (glIsShader (id)) glDeleteShader (id);
+				break;
+			case TYPE_TEXTURE:
+				if (glIsTexture (id)) glDeleteTextures (1, &id);
+				break;
+			#ifdef LIME_GLES3_API
+			case TYPE_VERTEX_ARRAY_OBJECT:
+				if (glIsVertexArray (id)) glDeleteVertexArrays (1, &id);
+				break;
+			#endif
+			default:
+				break;
+		}
+	}
+
 	void gc_gl_run () {
+		if (!gc_gl_pending.load (std::memory_order_acquire)) return;
 
-		if (gc_gl_id.size () > 0) {
-
-			gc_gl_mutex.Lock ();
-
-			int size = gc_gl_id.size ();
-
-			GLuint id;
-			GLObjectType type;
-
-			for (int i = 0; i < size; i++) {
-
-				id = gc_gl_id[i];
-				type = gc_gl_type[i];
-
-				switch (type) {
-
-					case TYPE_BUFFER:
-
-						if (glIsBuffer (id)) glDeleteBuffers (1, &id);
-						break;
-
-					case TYPE_FRAMEBUFFER:
-
-						if (glIsFramebuffer (id)) glDeleteFramebuffers (1, &id);
-						break;
-
-					case TYPE_PROGRAM:
-
-						if (glIsProgram (id)) glDeleteProgram (id);
-						break;
-
-					#ifdef LIME_GLES3_API
-					case TYPE_QUERY:
-
-						if (glIsQuery (id)) glDeleteQueries (1, &id);
-						break;
-					#endif
-
-					case TYPE_RENDERBUFFER:
-
-						if (glIsRenderbuffer (id)) glDeleteRenderbuffers (1, &id);
-						break;
-
-					#ifdef LIME_GLES3_API
-					case TYPE_SAMPLER:
-
-						if (glIsSampler (id)) glDeleteSamplers (1, &id);
-						break;
-					#endif
-
-					case TYPE_SHADER:
-
-						if (glIsShader (id)) glDeleteShader (id);
-						break;
-
-					case TYPE_TEXTURE:
-
-						if (glIsTexture (id)) glDeleteTextures (1, &id);
-						break;
-
-					#ifdef LIME_GLES3_API
-					case TYPE_VERTEX_ARRAY_OBJECT:
-
-						if (glIsVertexArray (id)) glDeleteVertexArrays (1, &id);
-						break;
-					#endif
-
-					default: break;
-
-				}
-
-			}
-
-			size = gc_gl_ptr.size ();
-			void* ptr;
-
-			for (int i = 0; i < size; i++) {
-
-				ptr = gc_gl_ptr[i];
-				//type = gc_gl_type[i];
-
-				#ifdef LIME_GLES3_API
-				if (glIsSync ((GLsync)ptr)) glDeleteSync ((GLsync)ptr);
-				#endif
-
-			}
-
-			gc_gl_id.clear ();
-			gc_gl_ptr.clear ();
-			gc_gl_type.clear ();
-
-			gc_gl_mutex.Unlock ();
-
+		std::vector<std::pair<GLObjectType, GLuint>> pendingIDs;
+		std::vector<void*> pendingPointers;
+		{
+			std::lock_guard<std::mutex> lock (gc_gl_mutex);
+			pendingIDs.swap (gc_gl_ids);
+			pendingPointers.swap (gc_gl_ptr);
+			gc_gl_pending.store (false, std::memory_order_release);
 		}
 
+		for (const auto& resource : pendingIDs) DeleteGLObject (resource.first, resource.second);
+		#ifdef LIME_GLES3_API
+		for (auto* pointer : pendingPointers) {
+			auto sync = static_cast<GLsync> (pointer);
+			if (glIsSync (sync)) glDeleteSync (sync);
+		}
+		#endif
 	}
 
 
@@ -342,6 +1173,8 @@ namespace lime {
 	void lime_gl_active_texture (int texture) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
+			// Unit zero is valid without querying the context's texture-unit limit.
+			if (!OpenGLBindings::renderThread->RecordActiveTexture (texture == GL_TEXTURE0)) return;
 			OpenGLBindings::renderThread->PushCommand ([=] () {
 				glActiveTexture (texture);
 			});
@@ -354,13 +1187,7 @@ namespace lime {
 
 	HL_PRIM void HL_NAME(hl_gl_active_texture) (int texture) {
 
-		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->PushCommand ([=] () {
-				glActiveTexture (texture);
-			});
-		} else {
-			glActiveTexture (texture);
-		}
+		lime_gl_active_texture (texture);
 
 	}
 
@@ -368,7 +1195,7 @@ namespace lime {
 	void lime_gl_attach_shader (int program, int shader) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glAttachShader (program, shader);
 			});
 		} else {
@@ -859,18 +1686,149 @@ namespace lime {
 	}
 
 
+	bool lime_gl_queue_quad_buffer (value batches, int quadCount, int usage) {
+		static const bool enabled = QuadBufferUploadEnabled ();
+		if (!enabled || !OpenGLBindings::renderThread || !OpenGLBindings::isMultiThreaded || !OpenGLBindings::CanRender ()
+			|| quadCount <= 0 || quadCount > (std::numeric_limits<int>::max) () / quadBytes || !val_is_array (batches)) return false;
+
+		try {
+			QuadBufferUpload upload;
+			const int batchCount = val_array_size (batches);
+			int capturedQuads = 0;
+			for (int batchIndex = 0; batchIndex < batchCount; ++batchIndex) {
+				QuadBufferBatch batch;
+				if (!batch.Snapshot (val_array_i (batches, batchIndex), quadCount - capturedQuads)) return false;
+				if (batch.Count () == 0) continue;
+				capturedQuads += batch.Count ();
+				upload.batches.emplace_back (std::move (batch));
+			}
+			if (capturedQuads != quadCount) return false;
+
+			// Reserve uninitialized output so allocation failure can use the Haxe path.
+			upload.vertices.reset (new (std::nothrow) float[quadCount * quadVertexFloats]);
+			if (!upload.vertices) return false;
+			upload.quadCount = quadCount;
+			upload.usage = usage;
+			upload.frame = FrameTimeline::CurrentWork ();
+			upload.phase = FrameTimeline::IsUpdate () ? "update" : "render";
+			return OpenGLBindings::renderThread->PushCommand (std::move (upload));
+		} catch (const std::bad_alloc&) {
+			return false;
+		} catch (const std::length_error&) {
+			return false;
+		}
+	}
+
+
+	bool lime_gl_queue_triangle_buffer (value batches, int vertexCount, int vertexSize, int usage) {
+		return TryQueueMeshUpload<TriangleBufferUpload> ([=] (TriangleBufferUpload& upload) {
+			return upload.Snapshot (batches, vertexCount, vertexSize, usage);
+		});
+	}
+
+
+	bool lime_gl_queue_tile_buffer (value records, int flags, int usage) {
+		return TryQueueMeshUpload<TileBufferUpload> ([=] (TileBufferUpload& upload) {
+			return upload.Snapshot (records, flags, usage);
+		});
+	}
+
+
+	bool lime_gl_queue_uniform_matrix (int location, int dimension, value values) {
+		if (!ShaderInputsWorkerReady ()) return false;
+		try {
+			UniformMatrixUpload upload;
+			return upload.Snapshot (location, dimension, values) && OpenGLBindings::renderThread->PushCommand (std::move (upload));
+		} catch (const std::bad_alloc&) {
+			return false;
+		} catch (const std::length_error&) {
+			return false;
+		}
+	}
+
+
+	bool lime_gl_queue_projection_matrix (int location, value values, int flags) {
+		if (!ShaderInputsWorkerReady ()) return false;
+		try {
+			ProjectionMatrixUpload upload;
+			return upload.Snapshot (location, values, flags) && OpenGLBindings::renderThread->PushCommand (std::move (upload));
+		} catch (const std::bad_alloc&) {
+			return false;
+		} catch (const std::length_error&) {
+			return false;
+		}
+	}
+
+
+	bool lime_gl_shader_attribute_repetition () {
+		return ShaderInputsWorkerReady ();
+	}
+
+
+	value lime_gl_snapshot_shader_params (value segments, value bytes, int byteOffset, int floatCount) {
+		if (!ShaderInputsWorkerReady ()) return alloc_null ();
+		auto snapshot = CaptureShaderParams (segments, bytes, byteOffset, floatCount);
+		if (!snapshot) return alloc_null ();
+		try {
+			std::unique_ptr<ShaderParamsTicket> holder (new ShaderParamsTicket (std::move (snapshot)));
+			const value ticket = alloc_abstract (ShaderParamsTicketKind (), holder.get ());
+			if (val_is_null (ticket)) return alloc_null ();
+			val_gc (ticket, FinalizeShaderParamsTicket);
+			holder.release ();
+			return ticket;
+		} catch (const std::bad_alloc&) {
+			return alloc_null ();
+		}
+	}
+
+
+	bool lime_gl_recapture_shader_params (value ticket, value segments, value view, int floatCount) {
+		if (!ShaderInputsWorkerReady () || !ValidShaderFloatCount (floatCount) || !val_is_object (view)) return false;
+		auto* holder = ShaderParamsTicketFromValue (ticket);
+		if (!holder) return false;
+		static const int bufferField = val_id ("buffer");
+		static const int offsetField = val_id ("byteOffset");
+		static const int lengthField = val_id ("byteLength");
+		const value offset = val_field (view, offsetField);
+		const value length = val_field (view, lengthField);
+		if (!val_is_int (offset) || !val_is_int (length) || val_int (length) < floatCount * shaderFloatBytes) return false;
+		auto snapshot = CaptureShaderParams (segments, val_field (view, bufferField), val_int (offset), floatCount);
+		if (!snapshot) return false;
+		holder->snapshot = std::move (snapshot);
+		return true;
+	}
+
+
+	bool lime_gl_queue_shader_params (value ticket, int usage) {
+		if (!ShaderInputsWorkerReady ()) return false;
+		const auto* holder = ShaderParamsTicketFromValue (ticket);
+		if (!holder) return false;
+		try {
+			const ShaderInputTrace trace;
+			auto snapshot = holder->snapshot;
+			return QueueGLCommand (std::move (snapshot), [=] (const std::shared_ptr<ShaderParamsSnapshot>& input) {
+				input->Upload (static_cast<GLenum> (usage), trace);
+			});
+		} catch (const std::bad_alloc&) {
+			return false;
+		}
+	}
+
+
+	bool lime_gl_materialize_shader_params (value ticket, value bytes, int byteOffset, int floatCount) {
+		const auto* holder = ShaderParamsTicketFromValue (ticket);
+		return holder && holder->snapshot->Materialize (bytes, byteOffset, floatCount);
+	}
+
+
 	void lime_gl_buffer_data (int target, int size, double data, int usage) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			void* dataCopy = nullptr;
-			if (data != 0) {
-				dataCopy = malloc(size);
-				memcpy(dataCopy, (void*)(uintptr_t)data, size);
-			}
+			auto dataCopy = CopyGLBytes (data, size);
+			if (data != 0 && size > 0 && !dataCopy) return;
 
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const void* dataCopy) {
 				glBufferData (target, size, dataCopy, usage);
-				if (dataCopy) free(dataCopy);
 			});
 		} else {
 			glBufferData (target, size, (void*)(uintptr_t)data, usage);
@@ -882,15 +1840,11 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_buffer_data) (int target, int size, double data, int usage) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			void* dataCopy = nullptr;
-			if (data != 0) {
-				dataCopy = malloc(size);
-				memcpy(dataCopy, (void*)(uintptr_t)data, size);
-			}
+			auto dataCopy = CopyGLBytes (data, size);
+			if (data != 0 && size > 0 && !dataCopy) return;
 
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const void* dataCopy) {
 				glBufferData (target, size, dataCopy, usage);
-				if (dataCopy) free(dataCopy);
 			});
 		} else {
 			glBufferData (target, size, (void*)(uintptr_t)data, usage);
@@ -902,15 +1856,11 @@ namespace lime {
 	void lime_gl_buffer_sub_data (int target, int offset, int size, double data) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			void* dataCopy = nullptr;
-			if (data != 0) {
-				dataCopy = malloc(size);
-				memcpy(dataCopy, (void*)(uintptr_t)data, size);
-			}
+			auto dataCopy = CopyGLBytes (data, size);
+			if (data != 0 && size > 0 && !dataCopy) return;
 
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const void* dataCopy) {
 				glBufferSubData (target, offset, size, dataCopy);
-				if (dataCopy) free(dataCopy);
 			});
 		} else {
 			glBufferSubData (target, offset, size, (void*)(uintptr_t)data);
@@ -922,15 +1872,11 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_buffer_sub_data) (int target, int offset, int size, double data) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			void* dataCopy = nullptr;
-			if (data != 0) {
-				dataCopy = malloc(size);
-				memcpy(dataCopy, (void*)(uintptr_t)data, size);
-			}
+			auto dataCopy = CopyGLBytes (data, size);
+			if (data != 0 && size > 0 && !dataCopy) return;
 
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const void* dataCopy) {
 				glBufferSubData (target, offset, size, dataCopy);
-				if (dataCopy) free(dataCopy);
 			});
 		} else {
 			glBufferSubData (target, offset, size, (void*)(uintptr_t)data);
@@ -942,7 +1888,7 @@ namespace lime {
 	int lime_gl_check_framebuffer_status (int target) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				return glCheckFramebufferStatus (target);
 			});
 		} else {
@@ -955,7 +1901,7 @@ namespace lime {
 	HL_PRIM int HL_NAME(hl_gl_check_framebuffer_status) (int target) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				return glCheckFramebufferStatus (target);
 			});
 		} else {
@@ -1023,12 +1969,11 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			GLfloat* dataCopy = new GLfloat[4];
-			memcpy(dataCopy, (void*)(uintptr_t)data, 4 * sizeof(GLfloat));
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)data, 4 * sizeof(GLfloat));
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glClearBufferfv (buffer, drawBuffer, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glClearBufferfv (buffer, drawBuffer, (GLfloat*)(uintptr_t)data);
@@ -1051,12 +1996,11 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			GLint* dataCopy = new GLint[4];
-			memcpy(dataCopy, (void*)(uintptr_t)data, 4 * sizeof(GLint));
+			std::unique_ptr<GLint[]> dataCopy (new GLint[4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)data, 4 * sizeof(GLint));
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLint* dataCopy) {
 				glClearBufferiv (buffer, drawBuffer, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glClearBufferiv (buffer, drawBuffer, (GLint*)(uintptr_t)data);
@@ -1079,12 +2023,11 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			GLuint* dataCopy = new GLuint[4];
-			memcpy(dataCopy, (void*)(uintptr_t)data, 4 * sizeof(GLuint));
+			std::unique_ptr<GLuint[]> dataCopy (new GLuint[4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)data, 4 * sizeof(GLuint));
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLuint* dataCopy) {
 				glClearBufferuiv (buffer, drawBuffer, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glClearBufferuiv (buffer, drawBuffer, (GLuint*)(uintptr_t)data);
@@ -1213,7 +2156,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [=] () {
 				GLuint64 timeout = (GLuint64) timeoutA << 32 | timeoutB;
 				return glClientWaitSync ((GLsync)sync->ptr, flags, timeout);
 			});
@@ -1257,7 +2200,7 @@ namespace lime {
 	void lime_gl_compile_shader (int shader) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glCompileShader (shader);
 				GLint status;
 				glGetShaderiv(shader, GL_COMPILE_STATUS, &status);
@@ -1283,7 +2226,7 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_compile_shader) (int shader) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glCompileShader (shader);
 				GLint status;
 				glGetShaderiv(shader, GL_COMPILE_STATUS, &status);
@@ -1308,12 +2251,11 @@ namespace lime {
 	void lime_gl_compressed_tex_image_2d (int target, int level, int internalformat, int width, int height, int border, int imageSize, double data) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			void* dataCopy = malloc(imageSize);
-			memcpy(dataCopy, (void*)(uintptr_t)data, imageSize);
+			auto dataCopy = CopyGLBytes (data, imageSize);
+			if (data != 0 && imageSize > 0 && !dataCopy) return;
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const void* dataCopy) {
 				glCompressedTexImage2D (target, level, internalformat, width, height, border, imageSize, dataCopy);
-				free(dataCopy);
 			});
 		} else {
 			glCompressedTexImage2D (target, level, internalformat, width, height, border, imageSize, (void*)(uintptr_t)data);
@@ -1325,12 +2267,11 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_compressed_tex_image_2d) (int target, int level, int internalformat, int width, int height, int border, int imageSize, double data) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			void* dataCopy = malloc(imageSize);
-			memcpy(dataCopy, (void*)(uintptr_t)data, imageSize);
+			auto dataCopy = CopyGLBytes (data, imageSize);
+			if (data != 0 && imageSize > 0 && !dataCopy) return;
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const void* dataCopy) {
 				glCompressedTexImage2D (target, level, internalformat, width, height, border, imageSize, dataCopy);
-				free(dataCopy);
 			});
 		} else {
 			glCompressedTexImage2D (target, level, internalformat, width, height, border, imageSize, (void*)(uintptr_t)data);
@@ -1343,12 +2284,11 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			void* dataCopy = malloc(imageSize);
-			memcpy(dataCopy, (void*)(uintptr_t)data, imageSize);
+			auto dataCopy = CopyGLBytes (data, imageSize);
+			if (data != 0 && imageSize > 0 && !dataCopy) return;
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const void* dataCopy) {
 				glCompressedTexImage3D (target, level, internalformat, width, height, depth, border, imageSize, dataCopy);
-				free(dataCopy);
 			});
 		} else {
 			glCompressedTexImage3D (target, level, internalformat, width, height, depth, border, imageSize, (void*)(uintptr_t)data);
@@ -1362,12 +2302,11 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			void* dataCopy = malloc(imageSize);
-			memcpy(dataCopy, (void*)(uintptr_t)data, imageSize);
+			auto dataCopy = CopyGLBytes (data, imageSize);
+			if (data != 0 && imageSize > 0 && !dataCopy) return;
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const void* dataCopy) {
 				glCompressedTexImage3D (target, level, internalformat, width, height, depth, border, imageSize, dataCopy);
-				free(dataCopy);
 			});
 		} else {
 			glCompressedTexImage3D (target, level, internalformat, width, height, depth, border, imageSize, (void*)(uintptr_t)data);
@@ -1380,12 +2319,11 @@ namespace lime {
 	void lime_gl_compressed_tex_sub_image_2d (int target, int level, int xoffset, int yoffset, int width, int height, int format, int imageSize, double data) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			void* dataCopy = malloc(imageSize);
-			memcpy(dataCopy, (void*)(uintptr_t)data, imageSize);
+			auto dataCopy = CopyGLBytes (data, imageSize);
+			if (data != 0 && imageSize > 0 && !dataCopy) return;
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const void* dataCopy) {
 				glCompressedTexSubImage2D (target, level, xoffset, yoffset, width, height, format, imageSize, dataCopy);
-				free(dataCopy);
 			});
 		} else {
 			glCompressedTexSubImage2D (target, level, xoffset, yoffset, width, height, format, imageSize, (void*)(uintptr_t)data);
@@ -1397,12 +2335,11 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_compressed_tex_sub_image_2d) (int target, int level, int xoffset, int yoffset, int width, int height, int format, int imageSize, double data) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			void* dataCopy = malloc(imageSize);
-			memcpy(dataCopy, (void*)(uintptr_t)data, imageSize);
+			auto dataCopy = CopyGLBytes (data, imageSize);
+			if (data != 0 && imageSize > 0 && !dataCopy) return;
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const void* dataCopy) {
 				glCompressedTexSubImage2D (target, level, xoffset, yoffset, width, height, format, imageSize, dataCopy);
-				free(dataCopy);
 			});
 		} else {
 			glCompressedTexSubImage2D (target, level, xoffset, yoffset, width, height, format, imageSize, (void*)(uintptr_t)data);
@@ -1415,12 +2352,11 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			void* dataCopy = malloc(imageSize);
-			memcpy(dataCopy, (void*)(uintptr_t)data, imageSize);
+			auto dataCopy = CopyGLBytes (data, imageSize);
+			if (data != 0 && imageSize > 0 && !dataCopy) return;
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const void* dataCopy) {
 				glCompressedTexSubImage3D (target, level, xoffset, yoffset, zoffset, width, height, depth, format, imageSize, dataCopy);
-				free(dataCopy);
 			});
 		} else {
 			glCompressedTexSubImage3D (target, level, xoffset, yoffset, zoffset, width, height, depth, format, imageSize, (void*)(uintptr_t)data);
@@ -1434,12 +2370,11 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			void* dataCopy = malloc(imageSize);
-			memcpy(dataCopy, (void*)(uintptr_t)data, imageSize);
+			auto dataCopy = CopyGLBytes (data, imageSize);
+			if (data != 0 && imageSize > 0 && !dataCopy) return;
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const void* dataCopy) {
 				glCompressedTexSubImage3D (target, level, xoffset, yoffset, zoffset, width, height, depth, format, imageSize, dataCopy);
-				free(dataCopy);
 			});
 		} else {
 			glCompressedTexSubImage3D (target, level, xoffset, yoffset, zoffset, width, height, depth, format, imageSize, (void*)(uintptr_t)data);
@@ -1561,36 +2496,33 @@ namespace lime {
 	}
 
 
-	int lime_gl_create_buffer () {
-
-		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
+	namespace {
+		int CreateBufferName (const char* operation) {
+			const auto generate = [] () {
 				GLuint id = 0;
 				glGenBuffers (1, &id);
 				return id;
-			});
-		} else {
-			GLuint id = 0;
-			glGenBuffers (1, &id);
-			return id;
+			};
+
+			auto* thread = OpenGLBindings::renderThread;
+			if (!thread || !OpenGLBindings::isMultiThreaded) return generate ();
+			const auto available = thread->TakeBufferName ();
+			if (available != 0) return available;
+			return thread->RunCommandAndWait<int> (operation, generate);
 		}
+	}
+
+
+	int lime_gl_create_buffer () {
+
+		return CreateBufferName (__func__);
 
 	}
 
 
 	HL_PRIM int HL_NAME(hl_gl_create_buffer) () {
 
-		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
-				GLuint id = 0;
-				glGenBuffers (1, &id);
-				return id;
-			});
-		} else {
-			GLuint id = 0;
-			glGenBuffers (1, &id);
-			return id;
-		}
+		return CreateBufferName (__func__);
 
 	}
 
@@ -1598,7 +2530,7 @@ namespace lime {
 	int lime_gl_create_framebuffer () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [] () {
 				GLuint id = 0;
 				glGenFramebuffers (1, &id);
 				return id;
@@ -1615,7 +2547,7 @@ namespace lime {
 	HL_PRIM int HL_NAME(hl_gl_create_framebuffer) () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [] () {
 				GLuint id = 0;
 				glGenFramebuffers (1, &id);
 				return id;
@@ -1632,7 +2564,7 @@ namespace lime {
 	int lime_gl_create_program () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [] () {
 				int pid = glCreateProgram ();
 				//printf("[GL] glCreateProgram: %d\n", pid);
 				return pid;
@@ -1647,7 +2579,7 @@ namespace lime {
 	HL_PRIM int HL_NAME(hl_gl_create_program) () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [] () {
 				return glCreateProgram ();
 			});
 		} else {
@@ -1660,7 +2592,7 @@ namespace lime {
 	int lime_gl_create_query () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [] () {
 				GLuint id = 0;
 				#ifdef LIME_GLES3_API
 				glGenQueries (1, &id);
@@ -1681,7 +2613,7 @@ namespace lime {
 	HL_PRIM int HL_NAME(hl_gl_create_query) () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [] () {
 				GLuint id = 0;
 				#ifdef LIME_GLES3_API
 				glGenQueries (1, &id);
@@ -1702,7 +2634,7 @@ namespace lime {
 	int lime_gl_create_renderbuffer () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [] () {
 				GLuint id = 0;
 				glGenRenderbuffers (1, &id);
 				return id;
@@ -1719,7 +2651,7 @@ namespace lime {
 	HL_PRIM int HL_NAME(hl_gl_create_renderbuffer) () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [] () {
 				GLuint id = 0;
 				glGenRenderbuffers (1, &id);
 				return id;
@@ -1736,7 +2668,7 @@ namespace lime {
 	int lime_gl_create_sampler () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [] () {
 				GLuint id = 0;
 				#ifdef LIME_GLES3_API
 				glGenSamplers (1, &id);
@@ -1757,7 +2689,7 @@ namespace lime {
 	HL_PRIM int HL_NAME(hl_gl_create_sampler) () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [] () {
 				GLuint id = 0;
 				#ifdef LIME_GLES3_API
 				glGenSamplers (1, &id);
@@ -1778,7 +2710,7 @@ namespace lime {
 	int lime_gl_create_shader (int type) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [=] () {
 				return glCreateShader (type);
 			});
 		} else {
@@ -1791,7 +2723,7 @@ namespace lime {
 	HL_PRIM int HL_NAME(hl_gl_create_shader) (int type) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [=] () {
 				return glCreateShader (type);
 			});
 		} else {
@@ -1801,36 +2733,33 @@ namespace lime {
 	}
 
 
-	int lime_gl_create_texture () {
-
-		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
+	namespace {
+		int CreateTextureName (const char* operation) {
+			const auto generate = [] () {
 				GLuint id = 0;
 				glGenTextures (1, &id);
 				return id;
-			});
-		} else {
-			GLuint id = 0;
-			glGenTextures (1, &id);
-			return id;
+			};
+
+			auto* thread = OpenGLBindings::renderThread;
+			if (!thread || !OpenGLBindings::isMultiThreaded) return generate ();
+			const auto available = thread->TakeTextureName ();
+			if (available != 0) return available;
+			return thread->RunCommandAndWait<int> (operation, generate);
 		}
+	}
+
+
+	int lime_gl_create_texture () {
+
+		return CreateTextureName (__func__);
 
 	}
 
 
 	HL_PRIM int HL_NAME(hl_gl_create_texture) () {
 
-		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
-				GLuint id = 0;
-				glGenTextures (1, &id);
-				return id;
-			});
-		} else {
-			GLuint id = 0;
-			glGenTextures (1, &id);
-			return id;
-		}
+		return CreateTextureName (__func__);
 
 	}
 
@@ -1838,7 +2767,7 @@ namespace lime {
 	int lime_gl_create_transform_feedback () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [] () {
 				GLuint id = 0;
 				#ifdef LIME_GLES3_API
 				glGenTransformFeedbacks (1, &id);
@@ -1859,7 +2788,7 @@ namespace lime {
 	HL_PRIM int HL_NAME(hl_gl_create_transform_feedback) () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [] () {
 				GLuint id = 0;
 				#ifdef LIME_GLES3_API
 				glGenTransformFeedbacks (1, &id);
@@ -1880,7 +2809,7 @@ namespace lime {
 	int lime_gl_create_vertex_array () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [] () {
 				GLuint id = 0;
 				#ifdef LIME_GLES3_API
 				glGenVertexArrays (1, &id);
@@ -1901,7 +2830,7 @@ namespace lime {
 	HL_PRIM int HL_NAME(hl_gl_create_vertex_array) () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int> ([] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int> (__func__, [] () {
 				GLuint id = 0;
 				#ifdef LIME_GLES3_API
 				glGenVertexArrays (1, &id);
@@ -2139,6 +3068,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (val_is_null (sync)) return;
+		if (!DeregisterGLObject (sync)) return;
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			GLsync s = (GLsync)val_data (sync);
 			OpenGLBindings::renderThread->PushCommand ([=] () {
@@ -2156,6 +3086,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (!sync) return;
+		if (!DeregisterGLObject (sync)) return;
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			GLsync s = (GLsync)sync->ptr;
 			OpenGLBindings::renderThread->PushCommand ([=] () {
@@ -2487,7 +3418,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		GLsizei size = val_array_size (buffers);
-		GLenum *dataCopy = new GLenum[size];
+		std::unique_ptr<GLenum[]> dataCopy (new GLenum[size]);
 
 		for (int i = 0; i < size; i++) {
 
@@ -2496,13 +3427,11 @@ namespace lime {
 		}
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLenum* dataCopy) {
 				glDrawBuffers (size, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
-			glDrawBuffers (size, dataCopy);
-			delete[] dataCopy;
+			glDrawBuffers (size, dataCopy.get ());
 		}
 		#endif
 
@@ -2514,12 +3443,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			GLsizei size = buffers->size;
-			GLenum* dataCopy = new GLenum[size];
-			memcpy(dataCopy, (GLenum*)hl_aptr (buffers, int), size * sizeof(GLenum));
+			std::unique_ptr<GLenum[]> dataCopy (new GLenum[size]);
+			memcpy(dataCopy.get (), (GLenum*)hl_aptr (buffers, int), size * sizeof(GLenum));
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLenum* dataCopy) {
 				glDrawBuffers (size, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			GLsizei size = buffers->size;
@@ -2728,56 +3656,53 @@ namespace lime {
 	}
 
 
-	value lime_gl_fence_sync (int condition, int flags) {
+	#ifdef LIME_GLES3_API
+	static void RegisterSync (void* handle, GLsync sync) {
+		std::lock_guard<std::mutex> lock (gc_gl_mutex);
+		glObjectPtrs[handle] = sync;
+		glObjectTypes[handle] = TYPE_SYNC;
+	}
 
-		#ifdef LIME_GLES3_API
+	static GLsync CreateSync (const char* operation, int condition, int flags) {
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<value>([=] () {
-				GLsync result = glFenceSync (condition, flags);
-				value handle = CFFIPointer (result, gc_gl_object);
-				glObjectPtrs[handle] = result;
-				return handle;
+			return OpenGLBindings::renderThread->RunCommandAndWait<GLsync> (operation, [=] () {
+				return glFenceSync (condition, flags);
 			});
-		} else {
-			GLsync result = glFenceSync (condition, flags);
+		}
+		return glFenceSync (condition, flags);
+	}
+	#endif
+
+	value lime_gl_fence_sync (int condition, int flags) {
+		#ifdef LIME_GLES3_API
+		GLsync result = CreateSync (__func__, condition, flags);
+		if (result) {
 			value handle = CFFIPointer (result, gc_gl_object);
-			glObjectPtrs[handle] = result;
+			RegisterSync (handle, result);
 			return handle;
 		}
-		#else
-		return alloc_null ();
 		#endif
-
+		return alloc_null ();
 	}
 
 
 	HL_PRIM HL_CFFIPointer* HL_NAME(hl_gl_fence_sync) (int condition, int flags) {
-
 		#ifdef LIME_GLES3_API
-		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<HL_CFFIPointer*>([=] () {
-				GLsync result = glFenceSync (condition, flags);
-				HL_CFFIPointer* handle = HLCFFIPointer (result, (hl_finalizer)gc_gl_object);
-				glObjectPtrs[handle] = result;
-				return handle;
-			});
-		} else {
-			GLsync result = glFenceSync (condition, flags);
-			HL_CFFIPointer* handle = HLCFFIPointer (result, (hl_finalizer)gc_gl_object);
-			glObjectPtrs[handle] = result;
+		GLsync result = CreateSync (__func__, condition, flags);
+		if (result) {
+			auto* handle = HLCFFIPointer (result, (hl_finalizer)gc_gl_object);
+			RegisterSync (handle, result);
 			return handle;
 		}
-		#else
-		return NULL;
 		#endif
-
+		return nullptr;
 	}
 
 
 	void lime_gl_finish () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glFinish ();
 			});
 		} else {
@@ -2790,7 +3715,7 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_finish) () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glFinish ();
 			});
 		} else {
@@ -2969,7 +3894,7 @@ namespace lime {
 				std::string name;
 			};
 
-			AttribInfo info = OpenGLBindings::renderThread->RunCommandAndWait<AttribInfo>([=] () {
+			AttribInfo info = OpenGLBindings::renderThread->RunCommandAndWait<AttribInfo>(__func__, [=] () {
 				std::string buffer (GL_ACTIVE_ATTRIBUTE_MAX_LENGTH, 0);
 				GLsizei outLen = 0;
 				GLsizei size = 0;
@@ -3018,7 +3943,7 @@ namespace lime {
 				std::string name;
 			};
 
-			AttribInfo info = OpenGLBindings::renderThread->RunCommandAndWait<AttribInfo>([=] () {
+			AttribInfo info = OpenGLBindings::renderThread->RunCommandAndWait<AttribInfo>(__func__, [=] () {
 				std::string buffer (GL_ACTIVE_ATTRIBUTE_MAX_LENGTH, 0);
 				GLsizei outLen = 0;
 				GLsizei size = 0;
@@ -3080,7 +4005,7 @@ namespace lime {
 				std::string name;
 			};
 
-			UniformInfo info = OpenGLBindings::renderThread->RunCommandAndWait<UniformInfo>([=] () {
+			UniformInfo info = OpenGLBindings::renderThread->RunCommandAndWait<UniformInfo>(__func__, [=] () {
 				std::string buffer (GL_ACTIVE_UNIFORM_MAX_LENGTH, 0);
 				GLsizei outLen = 0;
 				GLsizei size = 0;
@@ -3127,7 +4052,7 @@ namespace lime {
 				std::string name;
 			};
 
-			UniformInfo info = OpenGLBindings::renderThread->RunCommandAndWait<UniformInfo>([=] () {
+			UniformInfo info = OpenGLBindings::renderThread->RunCommandAndWait<UniformInfo>(__func__, [=] () {
 				std::string buffer (GL_ACTIVE_UNIFORM_MAX_LENGTH, 0);
 				GLsizei outLen = 0;
 				GLsizei size = 0;
@@ -3183,7 +4108,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				GLint param = 0;
 				glGetActiveUniformBlockiv (program, uniformBlockIndex, pname, &param);
 				return (int)param;
@@ -3204,7 +4129,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				GLint param = 0;
 				glGetActiveUniformBlockiv (program, uniformBlockIndex, pname, &param);
 				return (int)param;
@@ -3225,7 +4150,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetActiveUniformBlockiv (program, uniformBlockIndex, pname, (GLint*)(uintptr_t)params);
 			});
 		} else {
@@ -3240,7 +4165,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetActiveUniformBlockiv (program, uniformBlockIndex, pname, (GLint*)(uintptr_t)params);
 			});
 		} else {
@@ -3252,33 +4177,23 @@ namespace lime {
 
 
 	value lime_gl_get_active_uniform_block_name (int program, int uniformBlockIndex) {
-
 		#ifdef LIME_GLES3_API
-		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<value>([=] () {
-				GLint length;
-				glGetActiveUniformBlockiv (program, uniformBlockIndex, GL_UNIFORM_BLOCK_NAME_LENGTH, &length);
-
-				std::string buffer (length, 0);
-
-				glGetActiveUniformBlockName (program, uniformBlockIndex, length, 0, &buffer[0]);
-
-				return alloc_string (buffer.c_str ());
-			});
-		} else {
-			GLint length;
+		auto readName = [=] () {
+			GLint length = 0;
 			glGetActiveUniformBlockiv (program, uniformBlockIndex, GL_UNIFORM_BLOCK_NAME_LENGTH, &length);
+			if (length <= 0) return std::string ();
 
-			std::string buffer (length, 0);
-
-			glGetActiveUniformBlockName (program, uniformBlockIndex, length, 0, &buffer[0]);
-
-			return alloc_string (buffer.c_str ());
-		}
+			std::string name (length, '\0');
+			glGetActiveUniformBlockName (program, uniformBlockIndex, length, nullptr, &name[0]);
+			return name;
+		};
+		auto name = OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded
+			? OpenGLBindings::renderThread->RunCommandAndWait<std::string> (__func__, readName)
+			: readName ();
+		return alloc_string (name.c_str ());
 		#else
 		return alloc_null ();
 		#endif
-
 	}
 
 
@@ -3324,13 +4239,12 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			GLsizei size = uniformIndices->size;
-			GLenum *indicesCopy = new GLenum[size];
+			std::unique_ptr<GLenum[]> indicesCopy (new GLenum[size]);
 			GLenum *src = (GLenum*)hl_aptr (uniformIndices, int);
 			for(int i=0; i<size; i++) indicesCopy[i] = src[i];
 
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
-				glGetActiveUniformsiv (program, size, indicesCopy, pname, (GLint*)(uintptr_t)params);
-				delete[] indicesCopy;
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [&] () {
+				glGetActiveUniformsiv (program, size, indicesCopy.get (), pname, (GLint*)(uintptr_t)params);
 			});
 		} else {
 			GLsizei size = uniformIndices->size;
@@ -3396,9 +4310,9 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			std::string nameStr(name.__s);
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWaitOr<int>(__func__, [=] () {
 				return glGetAttribLocation (program, nameStr.c_str());
-			});
+			}, -1);
 		} else {
 			return glGetAttribLocation (program, name.__s);
 		}
@@ -3410,9 +4324,9 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			std::string nameStr = name ? (char*)hl_to_utf8(name->bytes) : "";
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWaitOr<int>(__func__, [=] () {
 				return glGetAttribLocation (program, nameStr.c_str());
-			});
+			}, -1);
 		} else {
 			return glGetAttribLocation (program, name ? (char*)hl_to_utf8 (name->bytes) : NULL);
 		}
@@ -3423,7 +4337,7 @@ namespace lime {
 	bool lime_gl_get_boolean (int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<bool>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<bool>(__func__, [=] () {
 				GLboolean params = 0;
 				glGetBooleanv (pname, &params);
 				return (bool)params;
@@ -3440,7 +4354,7 @@ namespace lime {
 	HL_PRIM bool HL_NAME(hl_gl_get_boolean) (int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<bool>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<bool>(__func__, [=] () {
 				unsigned char params;
 				glGetBooleanv (pname, &params);
 				return params;
@@ -3457,7 +4371,7 @@ namespace lime {
 	void lime_gl_get_booleanv (int pname, double params) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetBooleanv (pname, (GLboolean*)(uintptr_t)params);
 			});
 		} else {
@@ -3470,7 +4384,7 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_get_booleanv) (int pname, double params) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetBooleanv (pname, (GLboolean*)(uintptr_t)params);
 			});
 		} else {
@@ -3482,26 +4396,21 @@ namespace lime {
 
 	int lime_gl_get_buffer_parameteri (int target, int index) {
 
-		GLint params = 0;
-		glGetBufferParameteriv (target, index, &params);
-		return params;
+		auto query = [=] () {
+			GLint params = 0;
+			glGetBufferParameteriv (target, index, &params);
+			return params;
+		};
+		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded)
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, query);
+		return query();
 
 	}
 
 
 	HL_PRIM int HL_NAME(hl_gl_get_buffer_parameteri) (int target, int index) {
 
-		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
-				GLint params = 0;
-				glGetBufferParameteriv (target, index, &params);
-				return params;
-			});
-		} else {
-			GLint params = 0;
-			glGetBufferParameteriv (target, index, &params);
-			return params;
-		}
+		return lime_gl_get_buffer_parameteri (target, index);
 
 	}
 
@@ -3509,7 +4418,13 @@ namespace lime {
 	void lime_gl_get_buffer_parameteri64v (int target, int index, double params) {
 
 		#ifdef LIME_GLES3_API
-		glGetBufferParameteri64v (target, index, (GLint64*)(uintptr_t)params);
+		auto query = [=] () {
+			glGetBufferParameteri64v (target, index, (GLint64*)(uintptr_t)params);
+		};
+		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded)
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, query);
+		else
+			query();
 		#endif
 
 	}
@@ -3517,29 +4432,27 @@ namespace lime {
 
 	HL_PRIM void HL_NAME(hl_gl_get_buffer_parameteri64v) (int target, int index, double params) {
 
-		#ifdef LIME_GLES3_API
-		glGetBufferParameteri64v (target, index, (GLint64*)(uintptr_t)params);
-		#endif
+		lime_gl_get_buffer_parameteri64v (target, index, params);
 
 	}
 
 
 	void lime_gl_get_buffer_parameteriv (int target, int index, double params) {
 
-		glGetBufferParameteriv (target, index, (GLint*)(uintptr_t)params);
+		auto query = [=] () {
+			glGetBufferParameteriv (target, index, (GLint*)(uintptr_t)params);
+		};
+		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded)
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, query);
+		else
+			query();
 
 	}
 
 
 	HL_PRIM void HL_NAME(hl_gl_get_buffer_parameteriv) (int target, int index, double params) {
 
-		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
-				glGetBufferParameteriv (target, index, (GLint*)(uintptr_t)params);
-			});
-		} else {
-			glGetBufferParameteriv (target, index, (GLint*)(uintptr_t)params);
-		}
+		lime_gl_get_buffer_parameteriv (target, index, params);
 
 	}
 
@@ -3547,7 +4460,7 @@ namespace lime {
 	double lime_gl_get_buffer_pointerv (int target, int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<double>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<double>(__func__, [=] () {
 				uintptr_t result = 0;
 				#ifdef LIME_GLES3_API
 				glGetBufferPointerv (target, pname, (void**)&result);
@@ -3568,7 +4481,7 @@ namespace lime {
 	HL_PRIM double HL_NAME(hl_gl_get_buffer_pointerv) (int target, int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<double>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<double>(__func__, [=] () {
 				uintptr_t result = 0;
 				#ifdef LIME_GLES3_API
 				glGetBufferPointerv (target, pname, (void**)&result);
@@ -3599,7 +4512,7 @@ namespace lime {
 
 		#ifndef LIME_GLES
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetBufferSubData (target, (GLintptr)(uintptr_t)offset, size, (void*)(uintptr_t)data);
 			});
 		} else {
@@ -3647,7 +4560,7 @@ namespace lime {
 	int lime_gl_get_error () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				return glGetError ();
 			});
 		} else {
@@ -3660,7 +4573,7 @@ namespace lime {
 	HL_PRIM int HL_NAME(hl_gl_get_error) () {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				return glGetError ();
 			});
 		} else {
@@ -3773,7 +4686,7 @@ namespace lime {
 	float lime_gl_get_float (int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<float>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<float>(__func__, [=] () {
 				GLfloat params = 0;
 				glGetFloatv (pname, &params);
 				return (float)params;
@@ -3790,7 +4703,7 @@ namespace lime {
 	HL_PRIM float HL_NAME(hl_gl_get_float) (int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<float>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<float>(__func__, [=] () {
 				GLfloat params = 0;
 				glGetFloatv (pname, &params);
 				return (float)params;
@@ -3807,7 +4720,7 @@ namespace lime {
 	void lime_gl_get_floatv (int pname, double params) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetFloatv (pname, (GLfloat*)(uintptr_t)params);
 			});
 		} else {
@@ -3820,7 +4733,7 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_get_floatv) (int pname, double params) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetFloatv (pname, (GLfloat*)(uintptr_t)params);
 			});
 		} else {
@@ -3846,7 +4759,7 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			std::string nameStr = name ? (char*)hl_to_utf8(name->bytes) : "";
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				return glGetFragDataLocation (program, nameStr.c_str());
 			});
 		} else {
@@ -3862,7 +4775,7 @@ namespace lime {
 	int lime_gl_get_framebuffer_attachment_parameteri (int target, int attachment, int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				GLint params = 0;
 				glGetFramebufferAttachmentParameteriv (target, attachment, pname, &params);
 				return params;
@@ -3879,7 +4792,7 @@ namespace lime {
 	HL_PRIM int HL_NAME(hl_gl_get_framebuffer_attachment_parameteri) (int target, int attachment, int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				GLint params = 0;
 				glGetFramebufferAttachmentParameteriv (target, attachment, pname, &params);
 				return params;
@@ -3896,7 +4809,7 @@ namespace lime {
 	void lime_gl_get_framebuffer_attachment_parameteriv (int target, int attachment, int pname, double params) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetFramebufferAttachmentParameteriv (target, attachment, pname, (GLint*)(uintptr_t)params);
 			});
 		} else {
@@ -3909,7 +4822,7 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_get_framebuffer_attachment_parameteriv) (int target, int attachment, int pname, double params) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetFramebufferAttachmentParameteriv (target, attachment, pname, (GLint*)(uintptr_t)params);
 			});
 		} else {
@@ -3922,7 +4835,7 @@ namespace lime {
 	int lime_gl_get_integer (int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				GLint params = 0;
 				glGetIntegerv (pname, &params);
 				return (int)params;
@@ -3939,7 +4852,7 @@ namespace lime {
 	HL_PRIM int HL_NAME(hl_gl_get_integer) (int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				GLint params = 0;
 				glGetIntegerv (pname, &params);
 				return (int)params;
@@ -3957,7 +4870,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetInteger64v (pname, (GLint64*)(uintptr_t)params);
 			});
 		} else {
@@ -3972,7 +4885,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetInteger64v (pname, (GLint64*)(uintptr_t)params);
 			});
 		} else {
@@ -3987,7 +4900,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetInteger64i_v (pname, index, (GLint64*)(uintptr_t)params);
 			});
 		} else {
@@ -4002,7 +4915,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetInteger64i_v (pname, index, (GLint64*)(uintptr_t)params);
 			});
 		} else {
@@ -4016,7 +4929,7 @@ namespace lime {
 	void lime_gl_get_integerv (int pname, double params) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetIntegerv (pname, (GLint*)(uintptr_t)params);
 			});
 		} else {
@@ -4029,7 +4942,7 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_get_integerv) (int pname, double params) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetIntegerv (pname, (GLint*)(uintptr_t)params);
 			});
 		} else {
@@ -4043,7 +4956,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetIntegeri_v (pname, index, (GLint*)(uintptr_t)params);
 			});
 		} else {
@@ -4058,7 +4971,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetIntegeri_v (pname, index, (GLint*)(uintptr_t)params);
 			});
 		} else {
@@ -4073,7 +4986,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetInternalformativ (target, internalformat, pname, (GLsizei)bufSize, (GLint*)(uintptr_t)params);
 			});
 		} else {
@@ -4088,7 +5001,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetInternalformativ (target, internalformat, pname, (GLsizei)bufSize, (GLint*)(uintptr_t)params);
 			});
 		} else {
@@ -4139,7 +5052,7 @@ namespace lime {
 	value lime_gl_get_program_info_log (int handle) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			std::string log = OpenGLBindings::renderThread->RunCommandAndWait<std::string>([=] () {
+			std::string log = OpenGLBindings::renderThread->RunCommandAndWait<std::string>(__func__, [=] () {
 				GLuint program = handle;
 				GLint logSize = 0;
 				glGetProgramiv (program, GL_INFO_LOG_LENGTH, &logSize);
@@ -4179,7 +5092,7 @@ namespace lime {
 	HL_PRIM vbyte* HL_NAME(hl_gl_get_program_info_log) (int handle) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			std::string log = OpenGLBindings::renderThread->RunCommandAndWait<std::string>([=] () {
+			std::string log = OpenGLBindings::renderThread->RunCommandAndWait<std::string>(__func__, [=] () {
 				GLuint program = handle;
 				GLint logSize = 0;
 				glGetProgramiv (program, GL_INFO_LOG_LENGTH, &logSize);
@@ -4220,7 +5133,7 @@ namespace lime {
 	int lime_gl_get_programi (int program, int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				GLint params = 0;
 				glGetProgramiv (program, pname, &params);
 				return params;
@@ -4237,7 +5150,7 @@ namespace lime {
 	HL_PRIM int HL_NAME(hl_gl_get_programi) (int program, int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				GLint params = 0;
 				glGetProgramiv (program, pname, &params);
 				return (int)params;
@@ -4261,7 +5174,7 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_get_programiv) (int program, int pname, double params) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetProgramiv (program, pname, (GLint*)(uintptr_t)params);
 			});
 		} else {
@@ -4466,7 +5379,7 @@ namespace lime {
 	value lime_gl_get_shader_info_log (int handle) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			std::string log = OpenGLBindings::renderThread->RunCommandAndWait<std::string>([=] () {
+			std::string log = OpenGLBindings::renderThread->RunCommandAndWait<std::string>(__func__, [=] () {
 				GLuint shader = handle;
 				GLint logSize = 0;
 				glGetShaderiv (shader, GL_INFO_LOG_LENGTH, &logSize);
@@ -4507,7 +5420,7 @@ namespace lime {
 	HL_PRIM vbyte* HL_NAME(hl_gl_get_shader_info_log) (int handle) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			std::string log = OpenGLBindings::renderThread->RunCommandAndWait<std::string>([=] () {
+			std::string log = OpenGLBindings::renderThread->RunCommandAndWait<std::string>(__func__, [=] () {
 				GLuint shader = handle;
 				GLint logSize = 0;
 				glGetShaderiv (shader, GL_INFO_LOG_LENGTH, &logSize);
@@ -4549,7 +5462,7 @@ namespace lime {
 	int lime_gl_get_shaderi (int shader, int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				GLint params = 0;
 				glGetShaderiv (shader, pname, &params);
 				return params;
@@ -4566,7 +5479,7 @@ namespace lime {
 	HL_PRIM int HL_NAME(hl_gl_get_shaderi) (int shader, int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				GLint params = 0;
 				glGetShaderiv (shader, pname, &params);
 				return (int)params;
@@ -4590,7 +5503,7 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_get_shaderiv) (int shader, int pname, double params) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetShaderiv (shader, pname, (GLint*)(uintptr_t)params);
 			});
 		} else {
@@ -4655,7 +5568,7 @@ namespace lime {
 	value lime_gl_get_shader_source (int shader) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			std::string source = OpenGLBindings::renderThread->RunCommandAndWait<std::string>([=] () {
+			std::string source = OpenGLBindings::renderThread->RunCommandAndWait<std::string>(__func__, [=] () {
 				GLint len = 0;
 				glGetShaderiv (shader, GL_SHADER_SOURCE_LENGTH, &len);
 
@@ -4697,7 +5610,7 @@ namespace lime {
 	HL_PRIM vbyte* HL_NAME(hl_gl_get_shader_source) (int shader) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			std::string source = OpenGLBindings::renderThread->RunCommandAndWait<std::string>([=] () {
+			std::string source = OpenGLBindings::renderThread->RunCommandAndWait<std::string>(__func__, [=] () {
 				GLint len = 0;
 				glGetShaderiv (shader, GL_SHADER_SOURCE_LENGTH, &len);
 				if (len == 0) return std::string("");
@@ -4734,7 +5647,7 @@ namespace lime {
 	value lime_gl_get_string (int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			std::string val = OpenGLBindings::renderThread->RunCommandAndWait<std::string>([=] () {
+			std::string val = OpenGLBindings::renderThread->RunCommandAndWait<std::string>(__func__, [=] () {
 				const char* result = (const char*)glGetString (pname);
 				return result ? std::string(result) : std::string("");
 			});
@@ -4759,7 +5672,7 @@ namespace lime {
 	HL_PRIM vbyte* HL_NAME(hl_gl_get_string) (int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			std::string val = OpenGLBindings::renderThread->RunCommandAndWait<std::string>([=] () {
+			std::string val = OpenGLBindings::renderThread->RunCommandAndWait<std::string>(__func__, [=] () {
 				const char* result = (const char*)glGetString (pname);
 				return result ? std::string(result) : std::string("");
 			});
@@ -4879,7 +5792,7 @@ namespace lime {
 	float lime_gl_get_tex_parameterf (int target, int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<float>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<float>(__func__, [=] () {
 				GLfloat params = 0;
 				glGetTexParameterfv (target, pname, &params);
 				return (float)params;
@@ -4896,7 +5809,7 @@ namespace lime {
 	HL_PRIM float HL_NAME(hl_gl_get_tex_parameterf) (int target, int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<float>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<float>(__func__, [=] () {
 				GLfloat params = 0;
 				glGetTexParameterfv (target, pname, &params);
 				return (float)params;
@@ -4924,10 +5837,41 @@ namespace lime {
 	}
 
 
+	int lime_gl_get_tex_level_parameteri(int target, int level, int pname) {
+#if defined(LIME_SDL)
+		auto query = [=]() {
+#if defined(LIME_GLES) || defined(NATIVE_TOOLKIT_SDL_ANGLE)
+			const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+			int major = 0;
+			int minor = 0;
+			if (!version || std::sscanf(version, "OpenGL ES %d.%d", &major, &minor) != 2 ||
+				major < 3 || (major == 3 && minor == 0)) return 0;
+#endif
+#if defined(HX_WINDOWS)
+			using Procedure = void (APIENTRY*)(GLenum, GLint, GLenum, GLint*);
+#else
+			using Procedure = void (*)(GLenum, GLint, GLenum, GLint*);
+#endif
+			const auto getLevel = reinterpret_cast<Procedure>(SDL_GL_GetProcAddress("glGetTexLevelParameteriv"));
+			if (!getLevel) return 0;
+			GLint result = 0;
+			getLevel(target, level, pname, &result);
+			return static_cast<int>(result);
+		};
+
+		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded)
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, query);
+		return query();
+#else
+		return 0;
+#endif
+	}
+
+
 	int lime_gl_get_tex_parameteri (int target, int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				GLint params = 0;
 				glGetTexParameteriv (target, pname, &params);
 				return (int)params;
@@ -4944,7 +5888,7 @@ namespace lime {
 	HL_PRIM int HL_NAME(hl_gl_get_tex_parameteri) (int target, int pname) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				GLint params = 0;
 				glGetTexParameteriv (target, pname, &params);
 				return (int)params;
@@ -4961,7 +5905,7 @@ namespace lime {
 	void lime_gl_get_tex_parameteriv (int target, int pname, double params) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetTexParameteriv (target, pname, (GLint*)(uintptr_t)params);
 			});
 		} else {
@@ -4974,7 +5918,7 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_get_tex_parameteriv) (int target, int pname, double params) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glGetTexParameteriv (target, pname, (GLint*)(uintptr_t)params);
 			});
 		} else {
@@ -5169,7 +6113,7 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			std::string nameStr = uniformBlockName ? (char*)hl_to_utf8(uniformBlockName->bytes) : "";
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<int>(__func__, [=] () {
 				return glGetUniformBlockIndex (program, nameStr.c_str());
 			});
 		} else {
@@ -5182,13 +6126,63 @@ namespace lime {
 	}
 
 
+	value lime_gl_get_shader_binding_locations (int program, value names, int uniformCount) {
+
+		if (!val_is_array (names)) return alloc_null ();
+		const int count = val_array_size (names);
+		if (uniformCount < 0 || uniformCount > count) return alloc_null ();
+
+		std::vector<std::string> bindingNames;
+		bindingNames.reserve (count);
+		for (int index = 0; index < count; ++index) {
+			value name = val_array_i (names, index);
+			if (!val_is_string (name)) return alloc_null ();
+			bindingNames.emplace_back (val_string (name));
+		}
+
+		struct QueryResult {
+			bool completed = false;
+			std::vector<GLint> locations;
+		};
+
+		const auto query = [program, uniformCount, &bindingNames] () {
+			QueryResult result;
+			result.completed = true;
+			if (!glIsProgram (program)) return result;
+			GLint linked = GL_FALSE;
+			glGetProgramiv (program, GL_LINK_STATUS, &linked);
+			if (linked != GL_TRUE) return result;
+
+			result.locations.reserve (bindingNames.size ());
+			for (size_t index = 0; index < bindingNames.size (); ++index) {
+				const char* name = bindingNames[index].c_str ();
+				result.locations.push_back (index < static_cast<size_t> (uniformCount)
+					? glGetUniformLocation (program, name) : glGetAttribLocation (program, name));
+			}
+			return result;
+		};
+
+		const QueryResult result = OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded
+			? OpenGLBindings::renderThread->RunCommandAndWaitOr<QueryResult> (__func__, query, QueryResult ())
+			: query ();
+		if (!result.completed) return alloc_null ();
+
+		const int size = static_cast<int> (result.locations.size ());
+		value locations = alloc_array (size);
+		for (int index = 0; index < size; ++index) {
+			val_array_set_i (locations, index, alloc_int (result.locations[index]));
+		}
+		return locations;
+	}
+
+
 	int lime_gl_get_uniform_location (int program, HxString name) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			std::string nameStr(name.__s);
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWaitOr<int>(__func__, [=] () {
 				return glGetUniformLocation (program, nameStr.c_str());
-			});
+			}, -1);
 		} else {
 			return glGetUniformLocation (program, name.__s);
 		}
@@ -5200,9 +6194,9 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			std::string nameStr = name ? (char*)hl_to_utf8(name->bytes) : "";
-			return OpenGLBindings::renderThread->RunCommandAndWait<int>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWaitOr<int>(__func__, [=] () {
 				return glGetUniformLocation (program, nameStr.c_str());
-			});
+			}, -1);
 		} else {
 			return glGetUniformLocation (program, name ? (char*)hl_to_utf8 (name->bytes) : NULL);
 		}
@@ -5669,7 +6663,7 @@ namespace lime {
 	void lime_gl_link_program (int program) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glLinkProgram (program);
 				GLint status;
 				glGetProgramiv(program, GL_LINK_STATUS, &status);
@@ -5697,7 +6691,7 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_link_program) (int program) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glLinkProgram (program);
 				GLint status;
 				glGetProgramiv(program, GL_LINK_STATUS, &status);
@@ -5723,7 +6717,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<double>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<double>(__func__, [=] () {
 				uintptr_t result = (uintptr_t)glMapBufferRange (target, (GLintptr)(uintptr_t)offset, length, access);
 				return (double)result;
 			});
@@ -5742,7 +6736,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<double>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<double>(__func__, [=] () {
 				uintptr_t result = (uintptr_t)glMapBufferRange (target, (GLintptr)(uintptr_t)offset, length, access);
 				return (double)result;
 			});
@@ -5758,139 +6752,39 @@ namespace lime {
 
 
 	void lime_gl_object_deregister (value object) {
-
-		if (glObjectIDs.find (object) != glObjectIDs.end ()) {
-
-			GLuint id = glObjectIDs[object];
-			GLObjectType type = glObjectTypes[object];
-
-			glObjects[type].erase (id);
-			glObjectTypes.erase (object);
-			glObjectIDs.erase (object);
-
-		}
-
-		if (glObjectPtrs.find (object) != glObjectPtrs.end ()) {
-
-			value handle = (value)glObjectPtrs[object];
-			val_gc (handle, 0);
-			glObjectPtrs.erase (object);
-
-		}
-
+		auto handle = static_cast<value> (DeregisterGLObject (object));
+		if (handle) val_gc (handle, 0);
 	}
 
 
 	HL_PRIM void HL_NAME(hl_gl_object_deregister) (void* object) {
-
-		if (glObjectIDs.find (object) != glObjectIDs.end ()) {
-
-			GLuint id = glObjectIDs[object];
-			GLObjectType type = glObjectTypes[object];
-
-			glObjects[type].erase (id);
-			glObjectTypes.erase (object);
-			glObjectIDs.erase (object);
-
-		}
-
-		if (glObjectPtrs.find (object) != glObjectPtrs.end ()) {
-
-			HL_CFFIPointer* handle = (HL_CFFIPointer*)glObjectPtrs[object];
-			handle->finalizer = NULL;
-			//delete handle;
-			glObjectPtrs.erase (object);
-
-		}
-
+		auto* handle = static_cast<HL_CFFIPointer*> (DeregisterGLObject (object));
+		if (handle) handle->finalizer = nullptr;
 	}
 
 
 	value lime_gl_object_from_id (int id, int type) {
-
-		GLObjectType _type = (GLObjectType)type;
-
-		if (glObjects[_type].find (id) != glObjects[_type].end ()) {
-
-			return (value)glObjects[_type][id];
-
-		} else {
-
-			return alloc_null ();
-
-		}
-
+		auto object = static_cast<value> (FindGLObject (static_cast<GLObjectType> (type), id));
+		return object ? object : alloc_null ();
 	}
 
 
 	HL_PRIM void* HL_NAME(hl_gl_object_from_id) (int id, int type) {
-
-		GLObjectType _type = (GLObjectType)type;
-
-		if (glObjects[_type].find (id) != glObjects[_type].end ()) {
-
-			return glObjects[_type][id];
-
-		} else {
-
-			return NULL;
-
-		}
-
+		return FindGLObject (static_cast<GLObjectType> (type), id);
 	}
 
 
 	value lime_gl_object_register (int id, int type, value object) {
-
-		GLObjectType _type = (GLObjectType)type;
 		value handle = CFFIPointer (object, gc_gl_object);
-
-		//if (glObjects[_type].find (id) != glObjects[_type].end ()) {
-			//
-			//value otherObject = glObjects[_type][id];
-			//if (otherObject == object) return;
-			//
-			//glObjectTypes.erase (otherObject);
-			//glObjectIDs.erase (object);
-			//
-			//val_gc (otherObject, 0);
-			//
-		//}
-
-		glObjectTypes[object] = (GLObjectType)type;
-		glObjectIDs[object] = id;
-		glObjects[_type][id] = object;
-		glObjectPtrs[object] = handle;
-
+		RegisterGLObject (object, static_cast<GLObjectType> (type), id, handle);
 		return handle;
-
 	}
 
 
 	HL_PRIM HL_CFFIPointer* HL_NAME(hl_gl_object_register) (int id, int type, void* object) {
-
-		GLObjectType _type = (GLObjectType)type;
-		HL_CFFIPointer* handle = HLCFFIPointer ((vobj*)object, (hl_finalizer)gc_gl_object);
-
-		//if (glObjects[_type].find (id) != glObjects[_type].end ()) {
-			//
-			//value otherObject = glObjects[_type][id];
-			//if (otherObject == object) return;
-			//
-			//glObjectTypes.erase (otherObject);
-			//glObjectIDs.erase (object);
-			//
-			//val_gc (otherObject, 0);
-			//
-		//}
-
-		glObjectTypes[object] = (GLObjectType)type;
-		glObjectIDs[object] = id;
-		glObjects[_type][id] = object;
-		glObjectPtrs[object] = handle;
-
+		auto* handle = HLCFFIPointer (static_cast<vobj*> (object), (hl_finalizer)gc_gl_object);
+		RegisterGLObject (object, static_cast<GLObjectType> (type), id, handle);
 		return handle;
-
 	}
 
 
@@ -5997,12 +6891,11 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			void* binaryCopy = malloc(length);
-			memcpy(binaryCopy, (void*)(uintptr_t)binary, length);
+			auto binaryCopy = CopyGLBytes (binary, length);
+			if (binary != 0 && length > 0 && !binaryCopy) return;
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (binaryCopy), [=] (const void* binaryCopy) {
 				glProgramBinary (program, binaryFormat, binaryCopy, length);
-				free(binaryCopy);
 			});
 		} else {
 			glProgramBinary (program, binaryFormat, (void*)(uintptr_t)binary, length);
@@ -6016,12 +6909,11 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			void* binaryCopy = malloc(length);
-			memcpy(binaryCopy, (void*)(uintptr_t)binary, length);
+			auto binaryCopy = CopyGLBytes (binary, length);
+			if (binary != 0 && length > 0 && !binaryCopy) return;
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (binaryCopy), [=] (const void* binaryCopy) {
 				glProgramBinary (program, binaryFormat, binaryCopy, length);
-				free(binaryCopy);
 			});
 		} else {
 			glProgramBinary (program, binaryFormat, (void*)(uintptr_t)binary, length);
@@ -6095,7 +6987,7 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			// This MUST be synchronous because we are reading back to CPU memory provided by the caller
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glReadPixels (x, y, width, height, format, type, (void*)(uintptr_t)pixels);
 			});
 		} else {
@@ -6108,7 +7000,7 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_read_pixels) (int x, int y, int width, int height, int format, int type, double pixels) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glReadPixels (x, y, width, height, format, type, (void*)(uintptr_t)pixels);
 			});
 		} else {
@@ -6348,7 +7240,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		GLsizei size = val_array_size (shaders);
-		GLenum *shadersCopy = new GLenum[size];
+		std::unique_ptr<GLenum[]> shadersCopy (new GLenum[size]);
 
 		for (int i = 0; i < size; i++) {
 
@@ -6357,17 +7249,16 @@ namespace lime {
 		}
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			void* binaryCopy = malloc(length);
-			memcpy(binaryCopy, (void*)(uintptr_t)binary, length);
-			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
-				glShaderBinary (size, shadersCopy, binaryformat, binaryCopy, length);
-				delete[] shadersCopy;
-				free(binaryCopy);
-			});
+			auto binaryCopy = CopyGLBytes (binary, length);
+			if (binary != 0 && length > 0 && !binaryCopy) return;
+
+			using BinaryData = std::pair<std::unique_ptr<GLenum[]>, GLBytes>;
+			QueueGLCommand (BinaryData (std::move (shadersCopy), std::move (binaryCopy)),
+				[=] (const BinaryData& data) {
+					glShaderBinary (size, data.first.get (), binaryformat, data.second.get (), length);
+				});
 		} else {
-			glShaderBinary (size, shadersCopy, binaryformat, (void*)(uintptr_t)binary, length);
-			delete[] shadersCopy;
+			glShaderBinary (size, shadersCopy.get (), binaryformat, (void*)(uintptr_t)binary, length);
 		}
 		#endif
 
@@ -6378,23 +7269,22 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		GLsizei size = shaders->size;
-		GLenum *shadersCopy = new GLenum[size];
+		std::unique_ptr<GLenum[]> shadersCopy (new GLenum[size]);
 		
 		GLenum* src = (GLenum*)hl_aptr (shaders, int);
 		for(int i=0; i<size; i++) shadersCopy[i] = src[i];
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			void* binaryCopy = malloc(length);
-			memcpy(binaryCopy, (void*)(uintptr_t)binary, length);
-			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
-				glShaderBinary (size, shadersCopy, binaryformat, binaryCopy, length);
-				delete[] shadersCopy;
-				free(binaryCopy);
-			});
+			auto binaryCopy = CopyGLBytes (binary, length);
+			if (binary != 0 && length > 0 && !binaryCopy) return;
+
+			using BinaryData = std::pair<std::unique_ptr<GLenum[]>, GLBytes>;
+			QueueGLCommand (BinaryData (std::move (shadersCopy), std::move (binaryCopy)),
+				[=] (const BinaryData& data) {
+					glShaderBinary (size, data.first.get (), binaryformat, data.second.get (), length);
+				});
 		} else {
-			glShaderBinary (size, shadersCopy, binaryformat, (void*)(uintptr_t)binary, length);
-			delete[] shadersCopy;
+			glShaderBinary (size, shadersCopy.get (), binaryformat, (void*)(uintptr_t)binary, length);
 		}
 		#endif
 
@@ -6405,7 +7295,7 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			std::string sourceStr(source.__s);
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				const char* s = sourceStr.c_str();
 				glShaderSource (handle, 1, &s, 0);
 			});
@@ -6420,7 +7310,7 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			std::string sourceStr = source ? (char*)hl_to_utf8(source->bytes) : "";
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				const char* s = sourceStr.c_str();
 				glShaderSource (handle, 1, &s, 0);
 			});
@@ -6588,6 +7478,85 @@ namespace lime {
 	}
 
 
+	namespace {
+		constexpr GLenum pixelUnpackBuffer = 0x88EC;
+		constexpr GLenum pixelUnpackBufferBinding = 0x88EF;
+		constexpr GLenum unpackRowLength = 0x0CF2;
+		constexpr GLenum unpackSkipRows = 0x0CF3;
+		constexpr GLenum unpackSkipPixels = 0x0CF4;
+		constexpr GLenum bgraFormat = 0x80E1;
+
+		class PackedTextureUpload {
+		public:
+			PackedTextureUpload (int internalFormat, int width, int height, int format)
+				: internalFormat (internalFormat), width (width), height (height), format (format) {}
+
+			std::uint64_t byteLength () const {
+				if (width <= 0 || height <= 0 || (format != GL_RGBA && format != bgraFormat)) return 0;
+				return static_cast<std::uint64_t> (width) * height * 4;
+			}
+
+			void operator() (const void* pixels) const {
+				const char* version = reinterpret_cast<const char*> (glGetString (GL_VERSION));
+				if (!version) return;
+				const char* digits = std::strpbrk (version, "0123456789");
+				int major = 0;
+				int minor = 0;
+				if (digits) std::sscanf (digits, "%d.%d", &major, &minor);
+
+				const bool embedded = std::strncmp (version, "OpenGL ES", 9) == 0;
+				const bool unpackRows = !embedded || major >= 3 || SDL_GL_ExtensionSupported ("GL_EXT_unpack_subimage");
+				const bool unpackBuffer = major >= 3 || (embedded
+					? SDL_GL_ExtensionSupported ("GL_NV_pixel_buffer_object")
+					: (major == 2 && minor >= 1) || SDL_GL_ExtensionSupported ("GL_ARB_pixel_buffer_object")
+						|| SDL_GL_ExtensionSupported ("GL_EXT_pixel_buffer_object"));
+
+				// The caller supplies packed CPU pixels, independently of the context's unpack state.
+				GLint buffer = 0;
+				if (unpackBuffer) {
+					glGetIntegerv (pixelUnpackBufferBinding, &buffer);
+					if (buffer) glBindBuffer (pixelUnpackBuffer, 0);
+				}
+				const GLenum unpackModes[] = {GL_UNPACK_ALIGNMENT, unpackRowLength, unpackSkipRows, unpackSkipPixels};
+				const GLint packedValues[] = {4, 0, 0, 0};
+				GLint savedValues[4] = {};
+				const int modeCount = unpackRows ? 4 : 1;
+				for (int index = 0; index < modeCount; ++index) {
+					glGetIntegerv (unpackModes[index], &savedValues[index]);
+					if (savedValues[index] != packedValues[index]) glPixelStorei (unpackModes[index], packedValues[index]);
+				}
+				glTexImage2D (GL_TEXTURE_2D, 0, internalFormat, width, height, 0, format, GL_UNSIGNED_BYTE, pixels);
+				for (int index = 0; index < modeCount; ++index) {
+					if (savedValues[index] != packedValues[index]) glPixelStorei (unpackModes[index], savedValues[index]);
+				}
+				if (buffer) glBindBuffer (pixelUnpackBuffer, buffer);
+			}
+
+		private:
+			const int internalFormat;
+			const int width;
+			const int height;
+			const int format;
+		};
+	}
+
+	bool lime_gl_queue_packed_texture_image_2d (int internalFormat, int width, int height, int format, value buffer, int offset, int length) {
+		if (!OpenGLBindings::renderThread || !OpenGLBindings::isMultiThreaded || !OpenGLBindings::CanRender ()) return false;
+
+		const PackedTextureUpload upload (internalFormat, width, height, format);
+		const auto byteLength = upload.byteLength ();
+		if (offset < 0 || length <= 0 || byteLength == 0 || byteLength > static_cast<std::uint64_t> (length)) return false;
+
+		Bytes bytes (buffer);
+		if (!bytes.b || offset > bytes.length || length > bytes.length - offset) return false;
+
+		GLBytes pixels (std::malloc (static_cast<std::size_t> (byteLength)), std::free);
+		if (!pixels) return false;
+		memcpy (pixels.get (), bytes.b + offset, static_cast<std::size_t> (byteLength));
+		return QueueGLBuffer (std::move (pixels), upload);
+	}
+
+
 	void lime_gl_tex_image_2d (int target, int level, int internalformat, int width, int height, int border, int format, int type, double data) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
@@ -6610,7 +7579,7 @@ namespace lime {
 				return;
 			}
 
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glTexImage2D (target, level, internalformat, width, height, border, format, type, srcPtr);
 			});
 		} else {
@@ -6628,7 +7597,7 @@ namespace lime {
 					glTexImage2D (target, level, internalformat, width, height, border, format, type, nullptr);
 				});
 			} else {
-				OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+				OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 					glTexImage2D (target, level, internalformat, width, height, border, format, type, (void*)(uintptr_t)data);
 				});
 			}
@@ -6648,7 +7617,7 @@ namespace lime {
 					glTexImage3D (target, level, internalformat, width, height, depth, border, format, type, nullptr);
 				});
 			} else {
-				OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+				OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 					glTexImage3D (target, level, internalformat, width, height, depth, border, format, type, (void*)(uintptr_t)data);
 				});
 			}
@@ -6669,7 +7638,7 @@ namespace lime {
 					glTexImage3D (target, level, internalformat, width, height, depth, border, format, type, nullptr);
 				});
 			} else {
-				OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+				OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 					glTexImage3D (target, level, internalformat, width, height, depth, border, format, type, (void*)(uintptr_t)data);
 				});
 			}
@@ -6791,7 +7760,7 @@ namespace lime {
 				return;
 			}
 
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glTexSubImage2D (target, level, xoffset, yoffset, width, height, format, type, srcPtr);
 			});
 		} else {
@@ -6812,7 +7781,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glTexSubImage3D (target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, (void*)(uintptr_t)data);
 			});
 		} else {
@@ -6827,7 +7796,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
+			OpenGLBindings::renderThread->RunCommandAndWait<void>(__func__, [=] () {
 				glTexSubImage3D (target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, (void*)(uintptr_t)data);
 			});
 		} else {
@@ -6844,66 +7813,20 @@ namespace lime {
 		GLsizei size = val_array_size (varyings);
 		
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			// Deep copy the strings
-			char** _varyings = new char*[size];
-			std::vector<std::string> stringStorage;
-			stringStorage.reserve(size);
-			
-			for (int i = 0; i < size; i++) {
-				stringStorage.push_back(val_string (val_array_i (varyings, i)));
-				_varyings[i] = (char*)stringStorage.back().c_str();
+			std::vector<std::string> names;
+			names.reserve (size);
+			for (int index = 0; index < size; ++index) {
+				names.emplace_back (val_string (val_array_i (varyings, index)));
 			}
 
-			// We need to capture the data. But wait, capturing char** pointing to stack/local memory is dangerous in async.
-			// The PushCommand lambda will execute later.
-			// So we need a way to pass this data safely.
-			// Actually, stringStorage will be destroyed at end of function.
-			// So we must allocate persistent memory and free it in the lambda.
-			
-			// Let's allocate a single block or use a structure.
-			// Simplified approach: Vector of strings is hard to capture by value in lambda if we want C-array of pointers.
-			
-			// Let's create a struct to hold the data
-			struct VaryingsData {
-				int size;
-				char** names;
-				char* buffer; // flat buffer for all strings
-			};
-			
-			// Calculate total size
-			int totalLen = 0;
-			for (int i=0; i<size; i++) {
-				totalLen += strlen(val_string (val_array_i (varyings, i))) + 1;
-			}
-			
-			char* buffer = new char[totalLen];
-			char** names = new char*[size];
-			
-			char* ptr = buffer;
-			for (int i=0; i<size; i++) {
-				const char* src = val_string (val_array_i (varyings, i));
-				int len = strlen(src) + 1;
-				memcpy(ptr, src, len);
-				names[i] = ptr;
-				ptr += len;
-			}
-			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
-				// Re-patch pointers if necessary? No, 'buffer' is a pointer, 'names' is a pointer.
-				// But wait, 'names' contains pointers into 'buffer'.
-				// If we capture 'buffer' (the pointer) and 'names' (the pointer), it's fine.
-				// But we need to update 'names' entries to point to 'buffer' if we copied them?
-				// Actually, we allocated 'buffer' on heap, so its address is stable.
-				// 'names' is allocated on heap, its content (pointers to buffer) is stable.
-				
-				glTransformFeedbackVaryings (program, size, (const char**)names, bufferMode);
-				
-				delete[] buffer;
-				delete[] names;
+			QueueGLCommand (std::move (names), [=] (const std::vector<std::string>& ownedNames) {
+				std::vector<const GLchar*> pointers;
+				pointers.reserve (ownedNames.size ());
+				for (const auto& name : ownedNames) pointers.push_back (name.c_str ());
+				glTransformFeedbackVaryings (program, size, pointers.data (), bufferMode);
 			});
-			
 		} else {
-			const char **_varyings = (const char**)alloca (size * sizeof(GLenum));
+			const char **_varyings = (const char**)alloca (size * sizeof(const char*));
 
 			for (int i = 0; i < size; i++) {
 				_varyings[i] = val_string (val_array_i (varyings, i));
@@ -6956,12 +7879,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniform1fv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform1fv (location, count, (GLfloat*)(uintptr_t)_value);
@@ -6974,12 +7896,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniform1fv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform1fv (location, count, (GLfloat*)(uintptr_t)_value);
@@ -7018,12 +7939,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * sizeof(GLint);
-			GLint* dataCopy = new GLint[count];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLint[]> dataCopy (new GLint[count]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLint* dataCopy) {
 				glUniform1iv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform1iv (location, count, (GLint*)(uintptr_t)_value);
@@ -7036,12 +7956,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * sizeof(GLint);
-			GLint* dataCopy = new GLint[count];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLint[]> dataCopy (new GLint[count]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLint* dataCopy) {
 				glUniform1iv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform1iv (location, count, (GLint*)(uintptr_t)_value);
@@ -7085,12 +8004,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * sizeof(GLuint);
-			GLuint* dataCopy = new GLuint[count];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLuint[]> dataCopy (new GLuint[count]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLuint* dataCopy) {
 				glUniform1uiv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform1uiv (location, count, (GLuint*)(uintptr_t)_value);
@@ -7105,12 +8023,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * sizeof(GLuint);
-			GLuint* dataCopy = new GLuint[count];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLuint[]> dataCopy (new GLuint[count]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLuint* dataCopy) {
 				glUniform1uiv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform1uiv (location, count, (GLuint*)(uintptr_t)_value);
@@ -7150,12 +8067,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 2 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 2];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 2]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniform2fv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform2fv (location, count, (GLfloat*)(uintptr_t)_value);
@@ -7168,12 +8084,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 2 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 2];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 2]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniform2fv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform2fv (location, count, (GLfloat*)(uintptr_t)_value);
@@ -7212,12 +8127,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 2 * sizeof(GLint);
-			GLint* dataCopy = new GLint[count * 2];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLint[]> dataCopy (new GLint[count * 2]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLint* dataCopy) {
 				glUniform2iv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform2iv (location, count, (GLint*)(uintptr_t)_value);
@@ -7230,12 +8144,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 2 * sizeof(GLint);
-			GLint* dataCopy = new GLint[count * 2];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLint[]> dataCopy (new GLint[count * 2]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLint* dataCopy) {
 				glUniform2iv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform2iv (location, count, (GLint*)(uintptr_t)_value);
@@ -7276,12 +8189,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 2 * sizeof(GLuint);
-			GLuint* dataCopy = new GLuint[count * 2];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLuint[]> dataCopy (new GLuint[count * 2]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLuint* dataCopy) {
 				glUniform2uiv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform2uiv (location, count, (GLuint*)(uintptr_t)_value);
@@ -7321,12 +8233,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 3 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 3];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 3]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniform3fv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform3fv (location, count, (GLfloat*)(uintptr_t)_value);
@@ -7339,12 +8250,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 3 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 3];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 3]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniform3fv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform3fv (location, count, (GLfloat*)(uintptr_t)_value);
@@ -7383,12 +8293,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 3 * sizeof(GLint);
-			GLint* dataCopy = new GLint[count * 3];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLint[]> dataCopy (new GLint[count * 3]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLint* dataCopy) {
 				glUniform3iv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform3iv (location, count, (GLint*)(uintptr_t)_value);
@@ -7401,12 +8310,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 3 * sizeof(GLint);
-			GLint* dataCopy = new GLint[count * 3];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLint[]> dataCopy (new GLint[count * 3]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLint* dataCopy) {
 				glUniform3iv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform3iv (location, count, (GLint*)(uintptr_t)_value);
@@ -7444,12 +8352,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 3 * sizeof(GLuint);
-			GLuint* dataCopy = new GLuint[count * 3];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLuint[]> dataCopy (new GLuint[count * 3]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLuint* dataCopy) {
 				glUniform3uiv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform3uiv (location, count, (GLuint*)(uintptr_t)_value);
@@ -7464,12 +8371,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 3 * sizeof(GLuint);
-			GLuint* dataCopy = new GLuint[count * 3];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLuint[]> dataCopy (new GLuint[count * 3]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLuint* dataCopy) {
 				glUniform3uiv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform3uiv (location, count, (GLuint*)(uintptr_t)_value);
@@ -7509,12 +8415,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 4 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 4];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniform4fv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform4fv (location, count, (GLfloat*)(uintptr_t)_value);
@@ -7527,12 +8432,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 4 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 4];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniform4fv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform4fv (location, count, (GLfloat*)(uintptr_t)_value);
@@ -7571,12 +8475,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 4 * sizeof(GLint);
-			GLint* dataCopy = new GLint[count * 4];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLint[]> dataCopy (new GLint[count * 4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLint* dataCopy) {
 				glUniform4iv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform4iv (location, count, (GLint*)(uintptr_t)_value);
@@ -7589,12 +8492,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 4 * sizeof(GLint);
-			GLint* dataCopy = new GLint[count * 4];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLint[]> dataCopy (new GLint[count * 4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLint* dataCopy) {
 				glUniform4iv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform4iv (location, count, (GLint*)(uintptr_t)_value);
@@ -7638,12 +8540,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 4 * sizeof(GLuint);
-			GLuint* dataCopy = new GLuint[count * 4];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLuint[]> dataCopy (new GLuint[count * 4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLuint* dataCopy) {
 				glUniform4uiv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform4uiv (location, count, (GLuint*)(uintptr_t)_value);
@@ -7658,12 +8559,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 4 * sizeof(GLuint);
-			GLuint* dataCopy = new GLuint[count * 4];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLuint[]> dataCopy (new GLuint[count * 4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLuint* dataCopy) {
 				glUniform4uiv (location, count, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniform4uiv (location, count, (GLuint*)(uintptr_t)_value);
@@ -7707,12 +8607,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 2 * 2 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 2 * 2];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 2 * 2]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix2fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix2fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -7725,12 +8624,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 2 * 2 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 2 * 2];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 2 * 2]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix2fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix2fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -7744,12 +8642,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 2 * 3 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 2 * 3];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 2 * 3]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix2x3fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix2x3fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -7764,12 +8661,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 2 * 3 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 2 * 3];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 2 * 3]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix2x3fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix2x3fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -7784,12 +8680,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 2 * 4 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 2 * 4];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 2 * 4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix2x4fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix2x4fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -7804,12 +8699,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 2 * 4 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 2 * 4];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 2 * 4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix2x4fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix2x4fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -7823,12 +8717,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 3 * 3 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 3 * 3];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 3 * 3]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix3fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix3fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -7841,12 +8734,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 3 * 3 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 3 * 3];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 3 * 3]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix3fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix3fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -7860,12 +8752,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 3 * 2 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 3 * 2];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 3 * 2]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix3x2fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix3x2fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -7880,12 +8771,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 3 * 2 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 3 * 2];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 3 * 2]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix3x2fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix3x2fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -7900,12 +8790,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 3 * 4 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 3 * 4];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 3 * 4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix3x4fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix3x4fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -7920,12 +8809,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 3 * 4 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 3 * 4];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 3 * 4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix3x4fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix3x4fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -7939,13 +8827,12 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 16;
-			GLfloat* dataCopy = new GLfloat[dataSize];
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[dataSize]);
 			// Ensure we copy the full data. _value is a pointer to the start of the array.
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize * sizeof(GLfloat));
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize * sizeof(GLfloat));
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix4fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix4fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -7958,12 +8845,11 @@ namespace lime {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 4 * 4 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 4 * 4];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 4 * 4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix4fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix4fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -7977,12 +8863,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 4 * 2 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 4 * 2];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 4 * 2]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix4x2fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix4x2fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -7997,12 +8882,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 4 * 2 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 4 * 2];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 4 * 2]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix4x2fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix4x2fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -8017,12 +8901,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 4 * 3 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 4 * 3];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 4 * 3]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix4x3fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix4x3fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -8037,12 +8920,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = count * 4 * 3 * sizeof(GLfloat);
-			GLfloat* dataCopy = new GLfloat[count * 4 * 3];
-			memcpy(dataCopy, (void*)(uintptr_t)_value, dataSize);
+			std::unique_ptr<GLfloat[]> dataCopy (new GLfloat[count * 4 * 3]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)_value, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLfloat* dataCopy) {
 				glUniformMatrix4x3fv (location, count, transpose, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glUniformMatrix4x3fv (location, count, transpose, (GLfloat*)(uintptr_t)_value);
@@ -8067,7 +8949,7 @@ namespace lime {
 
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			return OpenGLBindings::renderThread->RunCommandAndWait<bool>([=] () {
+			return OpenGLBindings::renderThread->RunCommandAndWait<bool>(__func__, [=] () {
 				return glUnmapBuffer (target);
 			});
 		} else {
@@ -8253,12 +9135,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = 4 * sizeof(GLint);
-			GLint* dataCopy = new GLint[4];
-			memcpy(dataCopy, (void*)(uintptr_t)v, dataSize);
+			std::unique_ptr<GLint[]> dataCopy (new GLint[4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)v, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLint* dataCopy) {
 				glVertexAttribI4iv (index, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glVertexAttribI4iv (index, (GLint*)(uintptr_t)v);
@@ -8273,12 +9154,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = 4 * sizeof(GLint);
-			GLint* dataCopy = new GLint[4];
-			memcpy(dataCopy, (void*)(uintptr_t)v, dataSize);
+			std::unique_ptr<GLint[]> dataCopy (new GLint[4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)v, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLint* dataCopy) {
 				glVertexAttribI4iv (index, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glVertexAttribI4iv (index, (GLint*)(uintptr_t)v);
@@ -8323,12 +9203,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = 4 * sizeof(GLuint);
-			GLuint* dataCopy = new GLuint[4];
-			memcpy(dataCopy, (void*)(uintptr_t)v, dataSize);
+			std::unique_ptr<GLuint[]> dataCopy (new GLuint[4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)v, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLuint* dataCopy) {
 				glVertexAttribI4uiv (index, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glVertexAttribI4uiv (index, (GLuint*)(uintptr_t)v);
@@ -8343,12 +9222,11 @@ namespace lime {
 		#ifdef LIME_GLES3_API
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			int dataSize = 4 * sizeof(GLuint);
-			GLuint* dataCopy = new GLuint[4];
-			memcpy(dataCopy, (void*)(uintptr_t)v, dataSize);
+			std::unique_ptr<GLuint[]> dataCopy (new GLuint[4]);
+			memcpy(dataCopy.get (), (void*)(uintptr_t)v, dataSize);
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (dataCopy), [=] (const GLuint* dataCopy) {
 				glVertexAttribI4uiv (index, dataCopy);
-				delete[] dataCopy;
 			});
 		} else {
 			glVertexAttribI4uiv (index, (GLuint*)(uintptr_t)v);
@@ -8387,12 +9265,11 @@ namespace lime {
 	void lime_gl_vertex_attrib1fv (int index, double v) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			GLfloat* vCopy = new GLfloat[1];
-			memcpy(vCopy, (void*)(uintptr_t)v, 1 * sizeof(GLfloat));
+			std::unique_ptr<GLfloat[]> vCopy (new GLfloat[1]);
+			memcpy(vCopy.get (), (void*)(uintptr_t)v, 1 * sizeof(GLfloat));
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (vCopy), [=] (const GLfloat* vCopy) {
 				glVertexAttrib1fv (index, vCopy);
-				delete[] vCopy;
 			});
 		} else {
 			glVertexAttrib1fv (index, (GLfloat*)(uintptr_t)v);
@@ -8404,12 +9281,11 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_vertex_attrib1fv) (int index, double v) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			GLfloat* vCopy = new GLfloat[1];
-			memcpy(vCopy, (void*)(uintptr_t)v, 1 * sizeof(GLfloat));
+			std::unique_ptr<GLfloat[]> vCopy (new GLfloat[1]);
+			memcpy(vCopy.get (), (void*)(uintptr_t)v, 1 * sizeof(GLfloat));
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (vCopy), [=] (const GLfloat* vCopy) {
 				glVertexAttrib1fv (index, vCopy);
-				delete[] vCopy;
 			});
 		} else {
 			glVertexAttrib1fv (index, (GLfloat*)(uintptr_t)v);
@@ -8447,12 +9323,11 @@ namespace lime {
 	void lime_gl_vertex_attrib2fv (int index, double v) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			GLfloat* vCopy = new GLfloat[2];
-			memcpy(vCopy, (void*)(uintptr_t)v, 2 * sizeof(GLfloat));
+			std::unique_ptr<GLfloat[]> vCopy (new GLfloat[2]);
+			memcpy(vCopy.get (), (void*)(uintptr_t)v, 2 * sizeof(GLfloat));
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (vCopy), [=] (const GLfloat* vCopy) {
 				glVertexAttrib2fv (index, vCopy);
-				delete[] vCopy;
 			});
 		} else {
 			glVertexAttrib2fv (index, (GLfloat*)(uintptr_t)v);
@@ -8464,12 +9339,11 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_vertex_attrib2fv) (int index, double v) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			GLfloat* vCopy = new GLfloat[2];
-			memcpy(vCopy, (void*)(uintptr_t)v, 2 * sizeof(GLfloat));
+			std::unique_ptr<GLfloat[]> vCopy (new GLfloat[2]);
+			memcpy(vCopy.get (), (void*)(uintptr_t)v, 2 * sizeof(GLfloat));
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (vCopy), [=] (const GLfloat* vCopy) {
 				glVertexAttrib2fv (index, vCopy);
-				delete[] vCopy;
 			});
 		} else {
 			glVertexAttrib2fv (index, (GLfloat*)(uintptr_t)v);
@@ -8507,12 +9381,11 @@ namespace lime {
 	void lime_gl_vertex_attrib3fv (int index, double v) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			GLfloat* vCopy = new GLfloat[3];
-			memcpy(vCopy, (void*)(uintptr_t)v, 3 * sizeof(GLfloat));
+			std::unique_ptr<GLfloat[]> vCopy (new GLfloat[3]);
+			memcpy(vCopy.get (), (void*)(uintptr_t)v, 3 * sizeof(GLfloat));
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (vCopy), [=] (const GLfloat* vCopy) {
 				glVertexAttrib3fv (index, vCopy);
-				delete[] vCopy;
 			});
 		} else {
 			glVertexAttrib3fv (index, (GLfloat*)(uintptr_t)v);
@@ -8524,12 +9397,11 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_vertex_attrib3fv) (int index, double v) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			GLfloat* vCopy = new GLfloat[3];
-			memcpy(vCopy, (void*)(uintptr_t)v, 3 * sizeof(GLfloat));
+			std::unique_ptr<GLfloat[]> vCopy (new GLfloat[3]);
+			memcpy(vCopy.get (), (void*)(uintptr_t)v, 3 * sizeof(GLfloat));
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (vCopy), [=] (const GLfloat* vCopy) {
 				glVertexAttrib3fv (index, vCopy);
-				delete[] vCopy;
 			});
 		} else {
 			glVertexAttrib3fv (index, (GLfloat*)(uintptr_t)v);
@@ -8567,12 +9439,11 @@ namespace lime {
 	void lime_gl_vertex_attrib4fv (int index, double v) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			GLfloat* vCopy = new GLfloat[4];
-			memcpy(vCopy, (void*)(uintptr_t)v, 4 * sizeof(GLfloat));
+			std::unique_ptr<GLfloat[]> vCopy (new GLfloat[4]);
+			memcpy(vCopy.get (), (void*)(uintptr_t)v, 4 * sizeof(GLfloat));
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (vCopy), [=] (const GLfloat* vCopy) {
 				glVertexAttrib4fv (index, vCopy);
-				delete[] vCopy;
 			});
 		} else {
 			glVertexAttrib4fv (index, (GLfloat*)(uintptr_t)v);
@@ -8584,12 +9455,11 @@ namespace lime {
 	HL_PRIM void HL_NAME(hl_gl_vertex_attrib4fv) (int index, double v) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			GLfloat* vCopy = new GLfloat[4];
-			memcpy(vCopy, (void*)(uintptr_t)v, 4 * sizeof(GLfloat));
+			std::unique_ptr<GLfloat[]> vCopy (new GLfloat[4]);
+			memcpy(vCopy.get (), (void*)(uintptr_t)v, 4 * sizeof(GLfloat));
 			
-			OpenGLBindings::renderThread->PushCommand ([=] () {
+			QueueGLBuffer (std::move (vCopy), [=] (const GLfloat* vCopy) {
 				glVertexAttrib4fv (index, vCopy);
-				delete[] vCopy;
 			});
 		} else {
 			glVertexAttrib4fv (index, (GLfloat*)(uintptr_t)v);
@@ -8601,6 +9471,7 @@ namespace lime {
 	void lime_gl_viewport (int x, int y, int width, int height) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
+			if (!OpenGLBindings::renderThread->RecordViewport (x, y, width, height)) return;
 			OpenGLBindings::renderThread->PushCommand ([=] () {
 				glViewport (x, y, width, height);
 			});
@@ -8613,13 +9484,7 @@ namespace lime {
 
 	HL_PRIM void HL_NAME(hl_gl_viewport) (int x, int y, int width, int height) {
 
-		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			OpenGLBindings::renderThread->PushCommand ([=] () {
-				glViewport (x, y, width, height);
-			});
-		} else {
-			glViewport (x, y, width, height);
-		}
+		lime_gl_viewport (x, y, width, height);
 
 	}
 
@@ -8721,6 +9586,16 @@ namespace lime {
 	DEFINE_PRIME2v (lime_gl_blend_func);
 	DEFINE_PRIME4v (lime_gl_blend_func_separate);
 	DEFINE_PRIME10v (lime_gl_blit_framebuffer);
+	DEFINE_PRIME3 (lime_gl_queue_quad_buffer);
+	DEFINE_PRIME4 (lime_gl_queue_triangle_buffer);
+	DEFINE_PRIME3 (lime_gl_queue_tile_buffer);
+	DEFINE_PRIME3 (lime_gl_queue_uniform_matrix);
+	DEFINE_PRIME3 (lime_gl_queue_projection_matrix);
+	DEFINE_PRIME0 (lime_gl_shader_attribute_repetition);
+	DEFINE_PRIME4 (lime_gl_snapshot_shader_params);
+	DEFINE_PRIME4 (lime_gl_recapture_shader_params);
+	DEFINE_PRIME2 (lime_gl_queue_shader_params);
+	DEFINE_PRIME4 (lime_gl_materialize_shader_params);
 	DEFINE_PRIME4v (lime_gl_buffer_data);
 	DEFINE_PRIME4v (lime_gl_buffer_sub_data);
 	DEFINE_PRIME1 (lime_gl_check_framebuffer_status);
@@ -8843,6 +9718,7 @@ namespace lime {
 	DEFINE_PRIME3v (lime_gl_get_sync_parameteriv);
 	DEFINE_PRIME2 (lime_gl_get_tex_parameterf);
 	DEFINE_PRIME3v (lime_gl_get_tex_parameterfv);
+	DEFINE_PRIME3 (lime_gl_get_tex_level_parameteri);
 	DEFINE_PRIME2 (lime_gl_get_tex_parameteri);
 	DEFINE_PRIME3v (lime_gl_get_tex_parameteriv);
 	DEFINE_PRIME2 (lime_gl_get_transform_feedback_varying);
@@ -8853,6 +9729,7 @@ namespace lime {
 	DEFINE_PRIME2 (lime_gl_get_uniformui);
 	DEFINE_PRIME3v (lime_gl_get_uniformuiv);
 	DEFINE_PRIME2 (lime_gl_get_uniform_block_index);
+	DEFINE_PRIME3 (lime_gl_get_shader_binding_locations);
 	DEFINE_PRIME2 (lime_gl_get_uniform_location);
 	DEFINE_PRIME2 (lime_gl_get_vertex_attribf);
 	DEFINE_PRIME3v (lime_gl_get_vertex_attribfv);
@@ -8907,6 +9784,7 @@ namespace lime {
 	DEFINE_PRIME2v (lime_gl_stencil_mask_separate);
 	DEFINE_PRIME3v (lime_gl_stencil_op);
 	DEFINE_PRIME4v (lime_gl_stencil_op_separate);
+	DEFINE_PRIME7 (lime_gl_queue_packed_texture_image_2d);
 	DEFINE_PRIME9v (lime_gl_tex_image_2d);
 	DEFINE_PRIME10v (lime_gl_tex_image_3d);
 	DEFINE_PRIME3v (lime_gl_tex_parameterf);

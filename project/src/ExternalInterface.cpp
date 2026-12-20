@@ -15,6 +15,7 @@
 #include <graphics/utils/ImageDataUtil.h>
 #include <graphics/Image.h>
 #include <graphics/ImageBuffer.h>
+#include <graphics/GpuFrameUsage.h>
 #include <graphics/RenderEvent.h>
 #include <media/containers/OGG.h>
 #include <media/containers/WAV.h>
@@ -49,8 +50,14 @@
 #include <ui/WindowEvent.h>
 #include <utils/compress/LZMA.h>
 #include <utils/compress/Zlib.h>
+#include <utils/Bytes.h>
 #include <vm/NekoVM.h>
 #include "graphics/opengl/OpenGL.h"
+
+#ifdef LIME_FREETYPE
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#endif
 
 #ifdef HX_WINDOWS
 #include <locale>
@@ -63,8 +70,270 @@
 
 DEFINE_KIND (k_finalizer);
 
+#define SDL_MAIN_HANDLED
+#include <SDL.h>
+#include <map>
 
 namespace lime {
+
+	// ---- Group A (non-decoder) native functions integrated from upstream lime ----
+	// Gamepad/Joystick device registries live in the SDL backend translation units.
+	extern std::map<int, SDL_GameController*> gameControllers;
+	extern std::map<int, SDL_Joystick*> joysticks;
+
+	// Gesture registration holder (target currently has no GestureEvent class)
+	static ValuePointer* gestureCallback = nullptr;
+	static ValuePointer* gestureEventObject = nullptr;
+	#ifdef LIME_FREETYPE
+	static FT_Library fontLibrary = nullptr;
+	#endif
+
+
+	void lime_font_initialize_library () {
+		#ifdef LIME_FREETYPE
+		if (!fontLibrary) FT_Init_FreeType (&fontLibrary);
+		#endif
+	}
+
+
+	void lime_font_shutdown_library () {
+		#ifdef LIME_FREETYPE
+		if (fontLibrary) {
+			FT_Done_FreeType (fontLibrary);
+			fontLibrary = nullptr;
+		}
+		#endif
+	}
+
+
+	void writeBytesToFile (const char* path, unsigned char* data, int length) {
+		if (!path) return;
+		FILE_HANDLE* file = lime::fopen (path, "wb");
+		if (!file) return;
+		if (data && length > 0) lime::fwrite (data, 1, (size_t)length, file);
+		lime::fclose (file);
+	}
+
+
+	void lime_bytes_write_file (HxString path, value bytes) {
+		Bytes data (bytes);
+		std::string filePath (hxs_utf8 (path, nullptr));
+		writeBytesToFile (filePath.c_str (), data.b, data.length);
+	}
+
+
+	HL_PRIM void HL_NAME(hl_font_initialize_library) () {
+		lime_font_initialize_library ();
+	}
+
+
+	HL_PRIM void HL_NAME(hl_font_shutdown_library) () {
+		lime_font_shutdown_library ();
+	}
+
+
+	HL_PRIM void HL_NAME(hl_bytes_write_file) (hl_vstring* path, Bytes* bytes) {
+		char* filePath = path ? (char*)hl_to_utf8 ((const uchar*)path->bytes) : nullptr;
+		writeBytesToFile (filePath, bytes ? bytes->b : nullptr, bytes ? bytes->length : 0);
+		free (filePath);
+	}
+
+
+	value lime_system_get_hint (HxString hintKey) {
+
+		std::string key (hxs_utf8 (hintKey, nullptr));
+		if (key.rfind ("SDL_", 0) != 0) key = "SDL_" + key;
+		const char *hint = SDL_GetHint (key.c_str ());
+		if (hint) return alloc_string (hint);
+		else return alloc_null ();
+
+	}
+
+
+	void lime_system_set_hint (HxString hintKey, HxString hintValue) {
+
+		std::string key (hxs_utf8 (hintKey, nullptr));
+		if (key.rfind ("SDL_", 0) != 0) key = "SDL_" + key;
+		SDL_SetHint (key.c_str (), hxs_utf8 (hintValue, nullptr));
+
+	}
+
+
+	int lime_system_get_theme () {
+
+		// Bundled SDL has no SDL_GetSystemTheme; default to UNKNOWN (0).
+		return 0;
+
+	}
+
+
+	value lime_system_get_preferred_locales () {
+
+		SDL_Locale *preferredLocales = SDL_GetPreferredLocales ();
+
+		if (preferredLocales) {
+
+			int count = 0;
+			while (preferredLocales[count].language) count++;
+
+			value values = alloc_array (count);
+
+			for (int i = 0; i < count; i++) {
+
+				value value = alloc_empty_object ();
+				alloc_field (value, val_id ("language"), alloc_string (preferredLocales[i].language));
+				alloc_field (value, val_id ("country"), preferredLocales[i].country ? alloc_string (preferredLocales[i].country) : alloc_null ());
+				val_array_set_i (values, i, value);
+
+			}
+
+			SDL_free (preferredLocales);
+			return values;
+
+		}
+
+		return alloc_null ();
+
+	}
+
+
+	int lime_system_get_first_gyroscope_sensor_id () {
+
+		return -1;
+
+	}
+
+
+	int lime_system_get_first_accelerometer_sensor_id () {
+
+		return -1;
+
+	}
+
+
+	value lime_font_get_glyph_kerning (value fontHandle, int leftIndex, int rightIndex) {
+
+		Font *font = (Font*)val_data (fontHandle);
+		return (value)font->GetKerning (leftIndex, rightIndex);
+
+	}
+
+
+	double lime_window_get_handle (value window) {
+
+		Window *targetWindow = (Window*)val_data (window);
+		return (double)(uintptr_t)targetWindow->GetHandle ();
+
+	}
+
+
+	bool lime_window_set_vsync_mode (value window, int mode) {
+
+		Window *targetWindow = (Window*)val_data (window);
+		return targetWindow->SetVSyncMode (mode);
+
+	}
+
+
+	bool lime_window_set_always_on_top (value window, bool alwaysOnTop) {
+
+		Window *targetWindow = (Window*)val_data (window);
+		return targetWindow->SetAlwaysOnTop (alwaysOnTop);
+
+	}
+
+
+	int lime_application_alert (value application, int type, HxString message, HxString title, value buttons) {
+
+		(void)application; (void)type; (void)buttons;
+		SDL_ShowSimpleMessageBox (SDL_MESSAGEBOX_INFORMATION, hxs_utf8 (title, nullptr), hxs_utf8 (message, nullptr), nullptr);
+		return 0;
+
+	}
+
+
+	value lime_touch_get_devices () {
+
+		int count = SDL_GetNumTouchDevices ();
+		value values = alloc_array (count);
+
+		for (int i = 0; i < count; i++) {
+
+			val_array_set_i (values, i, alloc_int ((int)SDL_GetTouchDevice (i)));
+
+		}
+
+		return values;
+
+	}
+
+
+	value lime_touch_get_device_name (int id) {
+
+		// SDL_GetTouchDeviceName is absent from the bundled SDL headers; return null.
+		return alloc_null ();
+
+	}
+
+
+	int lime_touch_get_device_type (int id) {
+
+		SDL_TouchDeviceType type = SDL_GetTouchDeviceType ((SDL_TouchID)id);
+
+		switch (type) {
+
+			case SDL_TOUCH_DEVICE_DIRECT: return 0;
+			case SDL_TOUCH_DEVICE_INDIRECT_ABSOLUTE: return 1;
+			case SDL_TOUCH_DEVICE_INDIRECT_RELATIVE: return 2;
+			default: return -1;
+
+		}
+
+	}
+
+
+	void lime_gamepad_set_led (int id, int red, int green, int blue) {
+
+		auto it = gameControllers.find (id);
+		if (it == gameControllers.end ()) return;
+		SDL_GameControllerSetLED (it->second, (Uint8)red, (Uint8)green, (Uint8)blue);
+
+	}
+
+
+	void lime_joystick_rumble (int id, double lowFrequencyRumble, double highFrequencyRumble, int duration) {
+
+		auto it = joysticks.find (id);
+		if (it == joysticks.end ()) return;
+
+		if (lowFrequencyRumble < 0.0) lowFrequencyRumble = 0.0;
+		else if (lowFrequencyRumble > 1.0) lowFrequencyRumble = 1.0;
+		if (highFrequencyRumble < 0.0) highFrequencyRumble = 0.0;
+		else if (highFrequencyRumble > 1.0) highFrequencyRumble = 1.0;
+
+		SDL_JoystickRumble (it->second, (Uint16)(lowFrequencyRumble * 0xFFFF), (Uint16)(highFrequencyRumble * 0xFFFF), duration);
+
+	}
+
+
+	void lime_joystick_set_led (int id, int red, int green, int blue) {
+
+		auto it = joysticks.find (id);
+		if (it == joysticks.end ()) return;
+		SDL_JoystickSetLED (it->second, (Uint8)red, (Uint8)green, (Uint8)blue);
+
+	}
+
+
+	void lime_gesture_event_manager_register (value callback, value eventObject) {
+
+		if (gestureCallback) delete gestureCallback;
+		if (gestureEventObject) delete gestureEventObject;
+		gestureCallback = new ValuePointer (callback);
+		gestureEventObject = new ValuePointer (eventObject);
+
+	}
+
 
 
 	void gc_application (value handle) {
@@ -392,6 +661,16 @@ namespace lime {
 		Application* app = (Application*)application->ptr;
 		app->SetLockRender (split);
 
+	}
+
+	void lime_application_set_stable_update_pacing (value application, bool enabled) {
+		Application* app = (Application*)val_data (application);
+		app->SetStableUpdatePacing (enabled);
+	}
+
+	HL_PRIM void HL_NAME(hl_application_set_stable_update_pacing) (HL_CFFIPointer* application, bool enabled) {
+		Application* app = (Application*)application->ptr;
+		app->SetStableUpdatePacing (enabled);
 	}
 
 	bool lime_application_update (value application) {
@@ -2159,6 +2438,59 @@ namespace lime {
 	}
 
 
+	#if defined(LIME_PNG) || defined(LIME_JPEG)
+	static value DecodeScaledImage (value data, value buffer, ImageDecodeScale& scale) {
+
+		Bytes bytes;
+		Resource resource;
+		if (val_is_string (data)) {
+			resource = Resource (val_string (data));
+		} else {
+			bytes.Set (data);
+			if (!bytes.b || bytes.length == 0) return alloc_null ();
+			resource = Resource (&bytes);
+		}
+
+		ImageBuffer imageBuffer (alloc_null ());
+		bool decoded = false;
+		#ifdef LIME_PNG
+		decoded = PNG::Decode (&resource, &imageBuffer, true, &scale);
+		#endif
+		#ifdef LIME_JPEG
+		if (!decoded && !scale.pngRecognized && !scale.allocationFailed) decoded = JPEG::Decode (&resource, &imageBuffer, true, &scale);
+		#endif
+		if (!decoded) return alloc_null ();
+
+		value result = alloc_empty_object ();
+		alloc_field (result, val_id ("buffer"), imageBuffer.Value (buffer));
+		alloc_field (result, val_id ("sourceWidth"), alloc_int (scale.sourceWidth));
+		alloc_field (result, val_id ("sourceHeight"), alloc_int (scale.sourceHeight));
+		return result;
+
+	}
+	#endif
+
+
+	value lime_image_load_scaled (value data, value buffer, value options) {
+
+		#if defined(LIME_PNG) || defined(LIME_JPEG)
+		if (val_is_null (data) || val_is_null (buffer) || val_is_null (options)) return alloc_null ();
+		ImageDecodeScale scale = {};
+		scale.maximum = val_int (val_field (options, val_id ("maximum")));
+		scale.threshold = val_int (val_field (options, val_id ("threshold")));
+		scale.ratio = val_number (val_field (options, val_id ("ratio")));
+		if (scale.maximum <= 0 && scale.ratio >= 1) return alloc_null ();
+
+		value result = DecodeScaledImage (data, buffer, scale);
+		if (scale.allocationFailed) val_throw (alloc_string ("Could not allocate resized image pixels"));
+		return result;
+		#else
+		return alloc_null ();
+		#endif
+
+	}
+
+
 	void lime_image_data_util_color_transform (value image, value rect, value colorMatrix) {
 
 		Image _image = Image (image);
@@ -2860,6 +3192,13 @@ namespace lime {
 
 		RenderEvent::callback = new ValuePointer (callback);
 		RenderEvent::eventObject = new ValuePointer (eventObject);
+
+	}
+
+
+	value lime_novaflare_gpu_usage (value enabled) {
+
+		return alloc_float (GpuFrameUsage::Read (val_bool (enabled)));
 
 	}
 
@@ -4169,6 +4508,7 @@ namespace lime {
 	DEFINE_PRIME2v (lime_application_set_frame_rate);
 	DEFINE_PRIME2v (lime_application_set_render_frame_rate);
 	DEFINE_PRIME2v (lime_application_set_split_update);
+	DEFINE_PRIME2v (lime_application_set_stable_update_pacing);
 	DEFINE_PRIME1 (lime_application_update);
 	DEFINE_PRIME2 (lime_audio_load);
 	DEFINE_PRIME2 (lime_audio_load_bytes);
@@ -4177,6 +4517,7 @@ namespace lime {
 	DEFINE_PRIME1 (lime_bytes_get_data_pointer);
 	DEFINE_PRIME2 (lime_bytes_get_data_pointer_offset);
 	DEFINE_PRIME2 (lime_bytes_read_file);
+	DEFINE_PRIME2v (lime_bytes_write_file);
 	DEFINE_PRIME1 (lime_cffi_get_native_pointer);
 	DEFINE_PRIME1 (lime_cffi_set_finalizer);
 	DEFINE_PRIME2v (lime_clipboard_event_manager_register);
@@ -4195,6 +4536,8 @@ namespace lime {
 	DEFINE_PRIME2v (lime_file_watcher_remove_directory);
 	DEFINE_PRIME1v (lime_file_watcher_update);
 	DEFINE_PRIME1 (lime_font_get_ascender);
+	DEFINE_PRIME0v (lime_font_initialize_library);
+	DEFINE_PRIME0v (lime_font_shutdown_library);
 	DEFINE_PRIME1 (lime_font_get_descender);
 	DEFINE_PRIME1 (lime_font_get_family_name);
 	DEFINE_PRIME2 (lime_font_get_glyph_index);
@@ -4239,6 +4582,7 @@ namespace lime {
 	DEFINE_PRIME2 (lime_image_load);
 	DEFINE_PRIME2 (lime_image_load_bytes);
 	DEFINE_PRIME2 (lime_image_load_file);
+	DEFINE_PRIME3 (lime_image_load_scaled);
 	DEFINE_PRIME1v (lime_image_set_max_texture_size);
 	DEFINE_PRIME0 (lime_jni_getenv);
 	DEFINE_PRIME2v (lime_joystick_event_manager_register);
@@ -4257,6 +4601,7 @@ namespace lime {
 	DEFINE_PRIME2 (lime_lzma_decompress);
 	DEFINE_PRIME2v (lime_mouse_event_manager_register);
 	DEFINE_PRIME1v (lime_neko_execute);
+	DEFINE_PRIM (lime_novaflare_gpu_usage, 1);
 	DEFINE_PRIME2v (lime_orientation_event_manager_register);
 	DEFINE_PRIME3 (lime_png_decode_bytes);
 	DEFINE_PRIME3 (lime_png_decode_file);
@@ -4325,6 +4670,26 @@ namespace lime {
 	DEFINE_PRIME3v (lime_window_warp_mouse);
 	DEFINE_PRIME1 (lime_window_get_opacity);
 	DEFINE_PRIME2v (lime_window_set_opacity);
+	DEFINE_PRIME1 (lime_system_get_hint);
+	DEFINE_PRIME2v (lime_system_set_hint);
+	DEFINE_PRIME0 (lime_system_get_theme);
+	DEFINE_PRIME0 (lime_system_get_preferred_locales);
+	DEFINE_PRIME0 (lime_system_get_first_gyroscope_sensor_id);
+	DEFINE_PRIME0 (lime_system_get_first_accelerometer_sensor_id);
+	DEFINE_PRIME3 (lime_font_get_glyph_kerning);
+	DEFINE_PRIME1 (lime_window_get_handle);
+	DEFINE_PRIME2 (lime_window_set_vsync_mode);
+	DEFINE_PRIME2 (lime_window_set_always_on_top);
+	DEFINE_PRIME5 (lime_application_alert);
+	DEFINE_PRIME0 (lime_touch_get_devices);
+	DEFINE_PRIME1 (lime_touch_get_device_name);
+	DEFINE_PRIME1 (lime_touch_get_device_type);
+	DEFINE_PRIME4v (lime_gamepad_set_led);
+	DEFINE_PRIME4v (lime_joystick_rumble);
+	DEFINE_PRIME4v (lime_joystick_set_led);
+	DEFINE_PRIME2v (lime_gesture_event_manager_register);
+
+
 	DEFINE_PRIME2 (lime_zlib_compress);
 	DEFINE_PRIME2 (lime_zlib_decompress);
 
@@ -4369,6 +4734,7 @@ namespace lime {
 	DEFINE_HL_PRIM (_VOID, hl_application_set_frame_rate, _TCFFIPOINTER _F64);
 	DEFINE_HL_PRIM (_VOID, hl_application_set_render_frame_rate, _TCFFIPOINTER _F64);
 	DEFINE_HL_PRIM (_VOID, hl_application_set_split_update, _TCFFIPOINTER _BOOL);
+	DEFINE_HL_PRIM (_VOID, hl_application_set_stable_update_pacing, _TCFFIPOINTER _BOOL);
 	DEFINE_HL_PRIM (_BOOL, hl_application_update, _TCFFIPOINTER);
 	DEFINE_HL_PRIM (_TAUDIOBUFFER, hl_audio_load_bytes, _TBYTES _TAUDIOBUFFER);
 	DEFINE_HL_PRIM (_TAUDIOBUFFER, hl_audio_load_file, _STRING _TAUDIOBUFFER);
@@ -4376,6 +4742,7 @@ namespace lime {
 	DEFINE_HL_PRIM (_F64, hl_bytes_get_data_pointer, _TBYTES);
 	DEFINE_HL_PRIM (_F64, hl_bytes_get_data_pointer_offset, _TBYTES _I32);
 	DEFINE_HL_PRIM (_TBYTES, hl_bytes_read_file, _STRING _TBYTES);
+	DEFINE_HL_PRIM (_VOID, hl_bytes_write_file, _STRING _TBYTES);
 	DEFINE_HL_PRIM (_F64, hl_cffi_get_native_pointer, _TCFFIPOINTER);
 	// DEFINE_PRIME1 (lime_cffi_set_finalizer);
 	DEFINE_HL_PRIM (_VOID, hl_clipboard_event_manager_register, _FUN(_VOID, _NO_ARG) _TCLIPBOARD_EVENT);
@@ -4394,6 +4761,8 @@ namespace lime {
 	DEFINE_HL_PRIM (_VOID, hl_file_watcher_remove_directory, _TCFFIPOINTER _I32);
 	DEFINE_HL_PRIM (_VOID, hl_file_watcher_update, _TCFFIPOINTER);
 	DEFINE_HL_PRIM (_I32, hl_font_get_ascender, _TCFFIPOINTER);
+	DEFINE_HL_PRIM (_VOID, hl_font_initialize_library, _NO_ARG);
+	DEFINE_HL_PRIM (_VOID, hl_font_shutdown_library, _NO_ARG);
 	DEFINE_HL_PRIM (_I32, hl_font_get_descender, _TCFFIPOINTER);
 	DEFINE_HL_PRIM (_BYTES, hl_font_get_family_name, _TCFFIPOINTER);
 	DEFINE_HL_PRIM (_I32, hl_font_get_glyph_index, _TCFFIPOINTER _STRING);

@@ -1,5 +1,8 @@
 package lime.app;
 
+import haxe.Int64;
+import lime.ui.MessageBoxType;
+
 import lime.graphics.RenderContext;
 import lime.system.System;
 import lime.system.Orientation;
@@ -664,6 +667,36 @@ class Application extends Module
 	{
 		return __backend.getDeviceOrientation();
 	}
+
+
+    public function alert(type:MessageBoxType=INFORMATION,message:String=null,title:String=null,buttons:Array<String>=null):Int {
+        #if (lime_cffi && cpp && !macro && !disable_cffi)
+        return @:privateAccess lime._internal.backend.native.NativeCFFI.lime_application_alert(__backend.handle,type,message,title,buttons);
+        #else
+        return -1;
+        #end
+    }
+
+
+	public function onGamepadAxisMovePrecise(gamepad:Gamepad, axis:GamepadAxis, value:Float, timestamp:Int64):Void {}
+
+	public function onGamepadButtonDownPrecise(gamepad:Gamepad, button:GamepadButton, timestamp:Int64):Void {}
+
+	public function onGamepadButtonUpPrecise(gamepad:Gamepad, button:GamepadButton, timestamp:Int64):Void {}
+
+	public function onKeyDownPrecise(keyCode:KeyCode, modifier:KeyModifier, timestamp:Int64):Void {}
+
+	public function onKeyUpPrecise(keyCode:KeyCode, modifier:KeyModifier, timestamp:Int64):Void {}
+
+	public function onWindowDropText(data:String, source:String, x:Float, y:Float):Void {}
+
+	public function onWindowDropBegin():Void {}
+
+	public function onWindowDropComplete(x:Float, y:Float):Void {}
+
+	public function onWindowDropPosition(x:Float, y:Float):Void {}
+
+	public var onThemeChange = new lime.app.Event<Void->Void>();
 }
 
 #if air

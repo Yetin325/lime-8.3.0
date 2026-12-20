@@ -13,6 +13,7 @@
 	<define name="lime-cairo" if="native" />
 	<define name="lime-canvas" if="html5" />
 	<define name="lime-cffi" if="native" />
+	<haxedef name="novaflare_shader_binding_locations" if="cpp" />
 	<define name="lime-curl" unless="lime-console || lime-switch || emscripten || flash || html5" />
 	<define name="lime-dom" if="html5" />
 	<define name="lime-harfbuzz" if="native" />
