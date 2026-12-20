@@ -6,6 +6,7 @@
 #include "OpenGLBindings.h"
 #include <graphics/RenderThread.h>
 #include <thread>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
@@ -58,6 +59,93 @@ namespace lime {
 	std::vector<void*> gc_gl_ptr;
 	std::vector<GLObjectType> gc_gl_type;
 	Mutex gc_gl_mutex;
+
+	// Track main-thread pixel-unpack state so glTexImage2D / glTexSubImage2D can stage
+	// pixel bytes asynchronously onto RenderThread without RunCommandAndWait DwmFlush stalls.
+	static int s_pixelUnpackBuffer = 0;
+	static int s_unpackAlignment = 4;
+	static int s_unpackRowLength = 0;
+	static int s_unpackSkipRows = 0;
+	static int s_unpackSkipPixels = 0;
+
+	static Mutex s_texStageMutex;
+	static std::vector<std::vector<unsigned char>*> s_texStagePool;
+
+	static int lime_gl_bytes_per_pixel (int format, int type) {
+		if (type != GL_UNSIGNED_BYTE) return 0;
+		switch (format) {
+			case GL_RGBA:
+			#ifdef GL_BGRA
+			case GL_BGRA:
+			#elif defined(GL_BGRA_EXT)
+			case GL_BGRA_EXT:
+			#else
+			case 0x80E1:
+			#endif
+				return 4;
+			case GL_RGB:
+			#ifdef GL_BGR
+			case GL_BGR:
+			#else
+			case 0x80E0:
+			#endif
+				return 3;
+			case GL_LUMINANCE_ALPHA:
+			#ifdef GL_RG
+			case GL_RG:
+			#endif
+				return 2;
+			case GL_ALPHA:
+			case GL_LUMINANCE:
+			#ifdef GL_RED
+			case GL_RED:
+			#endif
+				return 1;
+			default:
+				return 0;
+		}
+	}
+
+	static size_t lime_gl_calc_image_bytes (int width, int height, int format, int type) {
+		if (width <= 0 || height <= 0) return 0;
+		if (s_unpackRowLength != 0 || s_unpackSkipRows != 0 || s_unpackSkipPixels != 0) return 0;
+		int bpp = lime_gl_bytes_per_pixel (format, type);
+		if (bpp <= 0) return 0;
+		size_t align = (s_unpackAlignment == 1 || s_unpackAlignment == 2 || s_unpackAlignment == 4 || s_unpackAlignment == 8)
+			? static_cast<size_t>(s_unpackAlignment) : 4;
+		size_t rowBytes = static_cast<size_t>(width) * static_cast<size_t>(bpp);
+		size_t stride = (rowBytes + align - 1) & ~(align - 1);
+		return stride * static_cast<size_t>(height - 1) + rowBytes;
+	}
+
+	static std::vector<unsigned char>* lime_gl_acquire_stage_buf (size_t byteSize) {
+		std::vector<unsigned char>* best = nullptr;
+		s_texStageMutex.Lock ();
+		if (!s_texStagePool.empty ()) {
+			best = s_texStagePool.back ();
+			s_texStagePool.pop_back ();
+		}
+		s_texStageMutex.Unlock ();
+		if (!best) best = new std::vector<unsigned char> ();
+		if (best->size () < byteSize) best->resize (byteSize);
+		return best;
+	}
+
+	static void lime_gl_release_stage_buf (std::vector<unsigned char>* buf) {
+		if (!buf) return;
+		// Retain up to 3 reusable buffers (<= 16 MiB each) so 60fps video streaming has 0 malloc/free churn.
+		const size_t kMaxRetainedBytes = 16u * 1024u * 1024u;
+		bool kept = false;
+		if (buf->capacity () <= kMaxRetainedBytes) {
+			s_texStageMutex.Lock ();
+			if (s_texStagePool.size () < 3) {
+				s_texStagePool.push_back (buf);
+				kept = true;
+			}
+			s_texStageMutex.Unlock ();
+		}
+		if (!kept) delete buf;
+	}
 
 
 	void OpenGLBindings::BindRenderThread (RenderThread* thread) {
@@ -368,6 +456,12 @@ namespace lime {
 
 
 	void lime_gl_bind_buffer (int target, int buffer) {
+
+		#ifdef GL_PIXEL_UNPACK_BUFFER
+		if (target == GL_PIXEL_UNPACK_BUFFER) s_pixelUnpackBuffer = buffer;
+		#else
+		if (target == 0x88EC) s_pixelUnpackBuffer = buffer;
+		#endif
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			OpenGLBindings::renderThread->PushCommand ([=] () {
@@ -5832,6 +5926,23 @@ namespace lime {
 
 	void lime_gl_pixel_storei (int pname, int param) {
 
+		if (pname == GL_UNPACK_ALIGNMENT) s_unpackAlignment = param;
+		#ifdef GL_UNPACK_ROW_LENGTH
+		else if (pname == GL_UNPACK_ROW_LENGTH) s_unpackRowLength = param;
+		#else
+		else if (pname == 0x0CF2) s_unpackRowLength = param;
+		#endif
+		#ifdef GL_UNPACK_SKIP_ROWS
+		else if (pname == GL_UNPACK_SKIP_ROWS) s_unpackSkipRows = param;
+		#else
+		else if (pname == 0x0CF3) s_unpackSkipRows = param;
+		#endif
+		#ifdef GL_UNPACK_SKIP_PIXELS
+		else if (pname == GL_UNPACK_SKIP_PIXELS) s_unpackSkipPixels = param;
+		#else
+		else if (pname == 0x0CF4) s_unpackSkipPixels = param;
+		#endif
+
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
 			OpenGLBindings::renderThread->PushCommand ([=] () {
 				glPixelStorei (pname, param);
@@ -6480,15 +6591,27 @@ namespace lime {
 	void lime_gl_tex_image_2d (int target, int level, int internalformat, int width, int height, int border, int format, int type, double data) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			if ((void*)(uintptr_t)data == nullptr) {
+			void* srcPtr = (void*)(uintptr_t)data;
+			if (srcPtr == nullptr || s_pixelUnpackBuffer != 0) {
 				OpenGLBindings::renderThread->PushCommand ([=] () {
-					glTexImage2D (target, level, internalformat, width, height, border, format, type, nullptr);
+					glTexImage2D (target, level, internalformat, width, height, border, format, type, srcPtr);
 				});
 				return;
 			}
-			
+
+			size_t byteSize = lime_gl_calc_image_bytes (width, height, format, type);
+			if (byteSize > 0) {
+				std::vector<unsigned char>* stage = lime_gl_acquire_stage_buf (byteSize);
+				std::memcpy (stage->data (), srcPtr, byteSize);
+				OpenGLBindings::renderThread->PushCommand ([=] () {
+					glTexImage2D (target, level, internalformat, width, height, border, format, type, stage->data ());
+					lime_gl_release_stage_buf (stage);
+				});
+				return;
+			}
+
 			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
-				glTexImage2D (target, level, internalformat, width, height, border, format, type, (void*)(uintptr_t)data);
+				glTexImage2D (target, level, internalformat, width, height, border, format, type, srcPtr);
 			});
 		} else {
 			glTexImage2D (target, level, internalformat, width, height, border, format, type, (void*)(uintptr_t)data);
@@ -6649,9 +6772,27 @@ namespace lime {
 	void lime_gl_tex_sub_image_2d (int target, int level, int xoffset, int yoffset, int width, int height, int format, int type, double data) {
 
 		if (OpenGLBindings::renderThread && OpenGLBindings::isMultiThreaded) {
-			// Blocking for safety and simplicity
+			void* srcPtr = (void*)(uintptr_t)data;
+			if (srcPtr == nullptr || s_pixelUnpackBuffer != 0) {
+				OpenGLBindings::renderThread->PushCommand ([=] () {
+					glTexSubImage2D (target, level, xoffset, yoffset, width, height, format, type, srcPtr);
+				});
+				return;
+			}
+
+			size_t byteSize = lime_gl_calc_image_bytes (width, height, format, type);
+			if (byteSize > 0) {
+				std::vector<unsigned char>* stage = lime_gl_acquire_stage_buf (byteSize);
+				std::memcpy (stage->data (), srcPtr, byteSize);
+				OpenGLBindings::renderThread->PushCommand ([=] () {
+					glTexSubImage2D (target, level, xoffset, yoffset, width, height, format, type, stage->data ());
+					lime_gl_release_stage_buf (stage);
+				});
+				return;
+			}
+
 			OpenGLBindings::renderThread->RunCommandAndWait<void>([=] () {
-				glTexSubImage2D (target, level, xoffset, yoffset, width, height, format, type, (void*)(uintptr_t)data);
+				glTexSubImage2D (target, level, xoffset, yoffset, width, height, format, type, srcPtr);
 			});
 		} else {
 			glTexSubImage2D (target, level, xoffset, yoffset, width, height, format, type, (void*)(uintptr_t)data);
