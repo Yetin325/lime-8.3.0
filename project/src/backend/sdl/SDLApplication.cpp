@@ -1306,10 +1306,15 @@ void SDLApplication::ProcessTextEvent (SDL_Event* event) {
 			const bool drawFirst = lockRender && nextRenderCounter < nextUpdateCounter;
 			const auto deadline = drawFirst ? nextRenderCounter : nextUpdateCounter;
 			const auto updateSpinReserve = StableUpdateSpinReserve ();
-			// If drawing comes first, reserve only the overlap with the update's spin window.
+			// Give render deadlines their own sub-ms QPC spin reserve while foreground/focused
+			// so WaitableTimer wakeup overshoot never jitters draw cadence under VSync OFF.
 			const auto untilUpdate = nextUpdateCounter - deadline;
+			const auto overlapReserve = updateSpinReserve - (std::min) (updateSpinReserve, untilUpdate);
+			const auto drawSpinReserve = (drawFirst && updateSpinReserve)
+				? InitialUpdateSpinReserve (renderPeriodTicks, performanceFrequency)
+				: static_cast<Uint64>(0);
 			const auto spinReserve = (std::max) (performanceFrequency / 10000,
-				updateSpinReserve - (std::min) (updateSpinReserve, untilUpdate));
+				(std::max) (overlapReserve, drawSpinReserve));
 			const auto wakeCounter = WaitForFrameDeadline (deadline, performanceFrequency, spinReserve);
 			if (updateSpinReserve) ObserveStableUpdateWait (wakeCounter);
 		}
