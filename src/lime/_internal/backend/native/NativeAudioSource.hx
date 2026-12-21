@@ -39,6 +39,7 @@ class NativeAudioSource
 	private var position:Vector4;
 	private var samples:Int;
 	private var stream:Bool;
+	private var streamBuffer:UInt8Array;
 	private var streamTimer:Timer;
 	private var timer:Timer;
 
@@ -64,6 +65,7 @@ class NativeAudioSource
 				}
 				buffers = null;
 			}
+			streamBuffer = null;
 			handle = null;
 		}
 	}
@@ -212,7 +214,11 @@ class NativeAudioSource
 	private function readVorbisFileBuffer(vorbisFile:VorbisFile, length:Int):UInt8Array
 	{
 		#if lime_vorbis
-		var buffer = new UInt8Array(length);
+		if (streamBuffer == null || streamBuffer.length < length)
+		{
+			streamBuffer = new UInt8Array(length > STREAM_BUFFER_SIZE ? length : STREAM_BUFFER_SIZE);
+		}
+		var buffer = streamBuffer;
 		var read = 0, total = 0, readMax;
 
 		for (i in 0...STREAM_NUM_BUFFERS-1)
@@ -242,7 +248,7 @@ class NativeAudioSource
 			}
 		}
 
-		return buffer;
+		return length == buffer.length ? buffer : buffer.subarray(0, length);
 		#else
 		return null;
 		#end
